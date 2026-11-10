@@ -1,16 +1,14 @@
 use crate::ntapi::*;
+use crate::policy::*;
 use crate::AppState;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
-pub struct MemoryStats {
-    #[allow(dead_code)]
-    pub total_mb: u64,
-    pub available_mb: u64,
-    pub used_pct: u32,
-    pub available_pct: u32,
-}
+/// An automatic purge that gains less than this is treated as useless.
+const MIN_GAIN_MB: u32 = 100;
+const COOLDOWN: Duration = Duration::from_secs(60);
+const BACKOFF: Duration = Duration::from_secs(300);
 
 impl MemoryStats {
     pub fn query() -> Self {
@@ -25,122 +23,63 @@ impl MemoryStats {
             total_mb: total,
             available_mb: avail,
             used_pct: s.dwMemoryLoad,
-            available_pct: if total > 0 { (avail * 100 / total) as u32 } else { 100 },
+            // A failed query reads as "plenty", so it can never trigger a purge.
+            available_pct: (avail * 100).checked_div(total).unwrap_or(100) as u32,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PressureLevel {
-    None,
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
-impl PressureLevel {
-    pub fn assess(stats: &MemoryStats) -> Self {
-        match stats.available_pct {
-            0..=5 => Self::Critical,
-            6..=11 => Self::High,
-            12..=17 => Self::Medium,
-            18..=24 => Self::Low,
-            _ => Self::None,
+/// Runs `action` and returns the MB gained on the number that triggered it.
+fn run(api: &NtApi, action: Action, total_mb: u64) -> u32 {
+    match action {
+        Action::None => 0,
+        Action::PurgeStandby => {
+            let free = || api.memory_lists().map_or(0, |l| l.free_mb);
+            let before = free();
+            api.memory_command(MEM_PURGE_LOW_PRIORITY_STANDBY);
+            // Drop the whole cache only if the gentle purge was not enough.
+            if api.memory_lists().is_some_and(|l| standby_hogging(total_mb, l)) {
+                api.memory_command(MEM_PURGE_STANDBY_LIST);
+            }
+            free().saturating_sub(before) as u32
+        }
+        Action::TrimWorkingSets => {
+            let before = MemoryStats::query().available_mb;
+            api.memory_command(MEM_EMPTY_WORKING_SETS);
+            api.memory_command(MEM_FLUSH_MODIFIED_LIST); // dirty trimmed pages -> standby
+            MemoryStats::query().available_mb.saturating_sub(before) as u32
         }
     }
 }
 
-pub fn graduated_purge(api: &NtApi) -> PressureLevel {
-    let stats = MemoryStats::query();
-    let level = PressureLevel::assess(&stats);
-    if level == PressureLevel::None {
-        return level;
-    }
-
-    // Level 1: low-priority standby (safest, preserves most cache)
-    api.memory_command(MEM_PURGE_LOW_PRIORITY_STANDBY);
-
-    if level <= PressureLevel::Low {
-        return level;
-    }
-    std::thread::sleep(Duration::from_secs(2));
-    if PressureLevel::assess(&MemoryStats::query()) <= PressureLevel::Low {
-        return level;
-    }
-
-    // Level 2: full standby list
-    api.memory_command(MEM_PURGE_STANDBY_LIST);
-
-    if level <= PressureLevel::Medium {
-        return level;
-    }
-    std::thread::sleep(Duration::from_secs(2));
-    if PressureLevel::assess(&MemoryStats::query()) <= PressureLevel::Medium {
-        return level;
-    }
-
-    // Level 3: modified list + file cache + registry + combine
-    api.memory_command(MEM_FLUSH_MODIFIED_LIST);
+/// Manual "Purge Now": everything. Returns the MB of available memory gained.
+pub fn purge_all(api: &NtApi) -> u32 {
+    let before = MemoryStats::query().available_mb;
     api.flush_file_cache();
+    api.memory_command(MEM_PURGE_STANDBY_LIST);
     api.flush_registry_cache();
     api.combine_memory_lists();
-
-    if level <= PressureLevel::High {
-        return level;
-    }
-    std::thread::sleep(Duration::from_secs(2));
-    if PressureLevel::assess(&MemoryStats::query()) <= PressureLevel::High {
-        return level;
-    }
-
-    // Level 4: empty working sets (last resort — causes page faults)
+    // Trim last: trimmed pages stay on standby and fault back cheaply.
     api.memory_command(MEM_EMPTY_WORKING_SETS);
-    level
-}
-
-pub fn purge_all(api: &NtApi) {
-    api.memory_command(MEM_PURGE_LOW_PRIORITY_STANDBY);
-    api.memory_command(MEM_PURGE_STANDBY_LIST);
     api.memory_command(MEM_FLUSH_MODIFIED_LIST);
-    api.flush_file_cache();
-    api.flush_registry_cache();
-    api.combine_memory_lists();
-    api.memory_command(MEM_EMPTY_WORKING_SETS);
+    MemoryStats::query().available_mb.saturating_sub(before) as u32
 }
 
 pub fn monitor_loop(state: &AppState) {
-    let cooldown = Duration::from_secs(10);
-    let mut last_purge = Instant::now() - cooldown;
-    let mut timer_was_on = false;
-
-    while state.running.load(Relaxed) {
+    let mut next = Instant::now();
+    loop {
         std::thread::sleep(Duration::from_secs(2));
-        if !state.running.load(Relaxed) {
-            break;
-        }
-
-        // Handle timer resolution toggle
-        let timer_on = state.timer_on.load(Relaxed);
-        if timer_on != timer_was_on {
-            let _ = state.ntapi.set_timer_resolution(5000, timer_on); // 0.5ms
-            timer_was_on = timer_on;
-        }
-
-        if last_purge.elapsed() < cooldown {
+        if Instant::now() < next {
             continue;
         }
-
         let stats = MemoryStats::query();
-        if PressureLevel::assess(&stats) > PressureLevel::None {
-            graduated_purge(&state.ntapi);
-            state.purge_count.fetch_add(1, Relaxed);
-            last_purge = Instant::now();
+        let action = decide(&stats, state.ntapi.memory_lists());
+        if action == Action::None {
+            continue;
         }
-    }
-
-    // Restore timer resolution on exit
-    if timer_was_on {
-        let _ = state.ntapi.set_timer_resolution(5000, false);
+        let gained = run(&state.ntapi, action, stats.total_mb);
+        state.last_freed_mb.store(gained, Relaxed);
+        // A purge that barely helped would barely help again: wait much longer.
+        next = Instant::now() + if gained < MIN_GAIN_MB { BACKOFF } else { COOLDOWN };
     }
 }
