@@ -4,11 +4,11 @@ mod cleaner;
 mod ntapi;
 mod policy;
 
-use policy::MemoryStats;
 use ntapi::NtApi;
+use policy::MemoryStats;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::OnceLock;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Security::*;
@@ -42,8 +42,12 @@ static STATE: OnceLock<AppState> = OnceLock::new();
 fn enable_privileges() -> bool {
     unsafe {
         let mut token = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
-            .is_err()
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .is_err()
         {
             return false;
         }
@@ -83,7 +87,16 @@ fn create_colored_icon(color: u32) -> HICON {
         let bmp = CreateCompatibleBitmap(dc, 16, 16);
         let old = SelectObject(cdc, bmp);
         let brush = CreateSolidBrush(COLORREF(color));
-        FillRect(cdc, &RECT { left: 0, top: 0, right: 16, bottom: 16 }, brush);
+        FillRect(
+            cdc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            },
+            brush,
+        );
         SelectObject(cdc, old);
         let _ = DeleteObject(brush);
 
@@ -141,7 +154,10 @@ fn refresh_tray(hwnd: HWND, add: bool) {
     let color = pressure_color(&stats);
     let mut nid = tray_nid(hwnd);
     nid.uFlags = NIF_TIP;
-    set_tooltip(&mut nid, &format_tooltip(&stats, state.last_freed_mb.load(Relaxed)));
+    set_tooltip(
+        &mut nid,
+        &format_tooltip(&stats, state.last_freed_mb.load(Relaxed)),
+    );
     // Rebuild the icon only when its colour changes.
     if (state.icon_color.swap(color, Relaxed) != color) | add {
         nid.uFlags |= NIF_ICON;
@@ -151,16 +167,22 @@ fn refresh_tray(hwnd: HWND, add: bool) {
         nid.uFlags |= NIF_MESSAGE;
         nid.uCallbackMessage = WM_TRAYICON;
     }
-    unsafe {
-        let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid);
-        if !nid.hIcon.is_invalid() {
+    let ok = unsafe { Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &nid).as_bool() };
+    if !nid.hIcon.is_invalid() {
+        unsafe {
             let _ = DestroyIcon(nid.hIcon);
         }
+    }
+    // No icon to modify: the first add failed or Explorer restarted unseen. Retry the add.
+    if !ok && !add {
+        refresh_tray(hwnd, true);
     }
 }
 
 fn remove_tray_icon(hwnd: HWND) {
-    unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &tray_nid(hwnd)); }
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &tray_nid(hwnd));
+    }
 }
 
 fn format_tooltip(stats: &MemoryStats, last_freed_mb: u32) -> String {
@@ -178,15 +200,32 @@ fn show_context_menu(hwnd: HWND, state: &AppState) {
     unsafe {
         let menu = CreatePopupMenu().unwrap();
         let _ = AppendMenuW(menu, MF_STRING, IDM_PURGE, w!("Purge Now"));
-        let timer_flag = if state.timer_on.load(Relaxed) { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = AppendMenuW(menu, MF_STRING | timer_flag, IDM_TIMER, w!("Timer Resolution (0.5ms)"));
+        let timer_flag = if state.timer_on.load(Relaxed) {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING | timer_flag,
+            IDM_TIMER,
+            w!("Timer Resolution (0.5ms)"),
+        );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, w!("Exit"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
     }
@@ -198,8 +237,9 @@ fn manual_purge(state: &'static AppState) {
         return; // one at a time
     }
     std::thread::spawn(move || {
-        let freed = cleaner::purge_all(&state.ntapi);
-        state.last_freed_mb.store(freed, Relaxed);
+        if let Some(freed) = cleaner::purge_all(&state.ntapi) {
+            state.last_freed_mb.store(freed, Relaxed);
+        }
         state.purging.store(false, Relaxed);
     });
 }
@@ -222,8 +262,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_COMMAND => match wp.0 & 0xFFFF {
             IDM_PURGE => manual_purge(state),
             IDM_TIMER => {
-                let on = !state.timer_on.fetch_xor(true, Relaxed);
-                let _ = state.ntapi.set_timer_resolution(5000, on); // 0.5ms
+                // Flip the checkmark only if Windows accepted the change.
+                let on = !state.timer_on.load(Relaxed);
+                if state.ntapi.set_timer_resolution(5000, on).is_ok() {
+                    state.timer_on.store(on, Relaxed); // 0.5ms
+                }
             }
             IDM_EXIT => {
                 let _ = DestroyWindow(hwnd);
@@ -243,10 +286,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 // --- Entry point ---
 
 fn fatal(text: PCWSTR) {
-    unsafe { MessageBoxW(HWND::default(), text, w!("MemGuard"), MB_ICONERROR); }
+    unsafe {
+        MessageBoxW(HWND::default(), text, w!("MemGuard"), MB_ICONERROR);
+    }
 }
 
 fn main() {
+    // No console in a GUI-subsystem app: without this a panic just makes it vanish.
+    std::panic::set_hook(Box::new(|info| unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(format!("MemGuard crashed:\n{info}")),
+            w!("MemGuard"),
+            MB_ICONERROR,
+        );
+    }));
+
     // Single instance. The mutex is held until exit; Err means it belongs to an
     // elevated instance this process may not open.
     let mutex = unsafe { CreateMutexW(None, true, w!("MemGuardSingleInstance")) };
@@ -280,7 +335,9 @@ fn main() {
         lpszClassName: w!("MemGuardWnd"),
         ..Default::default()
     };
-    unsafe { RegisterClassW(&wc); }
+    unsafe {
+        RegisterClassW(&wc);
+    }
 
     // Hidden top-level window. Not message-only: those never receive the
     // TaskbarCreated broadcast. Never shown, so it gets no taskbar entry.
@@ -290,7 +347,10 @@ fn main() {
             w!("MemGuardWnd"),
             w!("MemGuard"),
             WS_POPUP,
-            0, 0, 0, 0,
+            0,
+            0,
+            0,
+            0,
             None,
             None,
             hinstance,
@@ -299,10 +359,17 @@ fn main() {
         .unwrap()
     };
 
+    // Explorer runs unelevated; UIPI drops its TaskbarCreated broadcast to us unless allowed.
+    unsafe {
+        let _ = ChangeWindowMessageFilterEx(hwnd, state.taskbar_created, MSGFLT_ALLOW, None);
+    }
+
     refresh_tray(hwnd, true);
 
     // UI update every 2 seconds
-    unsafe { SetTimer(hwnd, TIMER_UI, 2000, None); }
+    unsafe {
+        SetTimer(hwnd, TIMER_UI, 2000, None);
+    }
 
     // Not joined: process exit ends it and releases the timer-resolution request.
     std::thread::spawn(move || cleaner::monitor_loop(state));

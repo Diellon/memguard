@@ -16,7 +16,9 @@ impl MemoryStats {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
         };
-        unsafe { let _ = GlobalMemoryStatusEx(&mut s); }
+        unsafe {
+            let _ = GlobalMemoryStatusEx(&mut s);
+        }
         let total = s.ullTotalPhys / (1024 * 1024);
         let avail = s.ullAvailPhys / (1024 * 1024);
         Self {
@@ -29,32 +31,44 @@ impl MemoryStats {
     }
 }
 
+/// None if either sample failed: a half-measured delta would overstate the gain.
+fn delta(before: Option<u64>, after: Option<u64>) -> Option<u32> {
+    Some(after?.saturating_sub(before?) as u32)
+}
+
+fn free_mb(api: &NtApi) -> Option<u64> {
+    api.memory_lists().map(|l| l.free_mb)
+}
+
 /// Runs `action` and returns the MB gained on the number that triggered it.
-fn run(api: &NtApi, action: Action, total_mb: u64) -> u32 {
+fn run(api: &NtApi, action: Action, total_mb: u64) -> Option<u32> {
     match action {
-        Action::None => 0,
+        Action::None => Some(0),
         Action::PurgeStandby => {
-            let free = || api.memory_lists().map_or(0, |l| l.free_mb);
-            let before = free();
+            let before = free_mb(api);
             api.memory_command(MEM_PURGE_LOW_PRIORITY_STANDBY);
             // Drop the whole cache only if the gentle purge was not enough.
-            if api.memory_lists().is_some_and(|l| standby_hogging(total_mb, l)) {
+            if api
+                .memory_lists()
+                .is_some_and(|l| standby_hogging(total_mb, l))
+            {
                 api.memory_command(MEM_PURGE_STANDBY_LIST);
             }
-            free().saturating_sub(before) as u32
+            delta(before, free_mb(api))
         }
         Action::TrimWorkingSets => {
             let before = MemoryStats::query().available_mb;
             api.memory_command(MEM_EMPTY_WORKING_SETS);
             api.memory_command(MEM_FLUSH_MODIFIED_LIST); // dirty trimmed pages -> standby
-            MemoryStats::query().available_mb.saturating_sub(before) as u32
+            Some(MemoryStats::query().available_mb.saturating_sub(before) as u32)
         }
     }
 }
 
-/// Manual "Purge Now": everything. Returns the MB of available memory gained.
-pub fn purge_all(api: &NtApi) -> u32 {
-    let before = MemoryStats::query().available_mb;
+/// Manual "Purge Now": everything. Returns the MB moved onto the free list
+/// (standby already counts as "available", so that number would hide the gain).
+pub fn purge_all(api: &NtApi) -> Option<u32> {
+    let before = free_mb(api);
     api.flush_file_cache();
     api.memory_command(MEM_PURGE_STANDBY_LIST);
     api.flush_registry_cache();
@@ -62,7 +76,7 @@ pub fn purge_all(api: &NtApi) -> u32 {
     // Trim last: trimmed pages stay on standby and fault back cheaply.
     api.memory_command(MEM_EMPTY_WORKING_SETS);
     api.memory_command(MEM_FLUSH_MODIFIED_LIST);
-    MemoryStats::query().available_mb.saturating_sub(before) as u32
+    delta(before, free_mb(api))
 }
 
 pub fn monitor_loop(state: &AppState) {
@@ -74,12 +88,21 @@ pub fn monitor_loop(state: &AppState) {
         }
         let stats = MemoryStats::query();
         let action = decide(&stats, state.ntapi.memory_lists());
-        if action == Action::None {
+        // Shares the manual purge's flag: never two purges at once.
+        if action == Action::None || state.purging.swap(true, Relaxed) {
             continue;
         }
         let gained = run(&state.ntapi, action, stats.total_mb);
-        state.last_freed_mb.store(gained, Relaxed);
+        state.purging.store(false, Relaxed);
+        if let Some(g) = gained {
+            state.last_freed_mb.store(g, Relaxed);
+        }
         // A purge that barely helped would barely help again: wait much longer.
-        next = Instant::now() + if gained < MIN_GAIN_MB { BACKOFF } else { COOLDOWN };
+        next = Instant::now()
+            + if gained.unwrap_or(0) < MIN_GAIN_MB {
+                BACKOFF
+            } else {
+                COOLDOWN
+            };
     }
 }

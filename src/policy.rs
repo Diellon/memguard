@@ -59,7 +59,10 @@ mod tests {
     }
 
     fn lists(free_mb: u64, standby_mb: u64) -> Option<MemoryLists> {
-        Some(MemoryLists { free_mb, standby_mb })
+        Some(MemoryLists {
+            free_mb,
+            standby_mb,
+        })
     }
 
     #[test]
@@ -67,13 +70,19 @@ mod tests {
         // 16 GB machine. Plenty free: leave it alone.
         assert_eq!(decide(&stats(16384, 8000), lists(4000, 4000)), Action::None);
         // Free list empty, big cache: purging standby refills the free list.
-        assert_eq!(decide(&stats(16384, 8000), lists(500, 7500)), Action::PurgeStandby);
+        assert_eq!(
+            decide(&stats(16384, 8000), lists(500, 7500)),
+            Action::PurgeStandby
+        );
         // Free list empty but little cache: purging standby would gain nothing.
         assert_eq!(decide(&stats(16384, 3000), lists(500, 2500)), Action::None);
         // High usage alone (available 20%) is not a reason to purge.
         assert_eq!(decide(&stats(16384, 3276), lists(2000, 1276)), Action::None);
         // Critical: only trimming raises available memory.
-        assert_eq!(decide(&stats(16384, 800), lists(300, 500)), Action::TrimWorkingSets);
+        assert_eq!(
+            decide(&stats(16384, 800), lists(300, 500)),
+            Action::TrimWorkingSets
+        );
         // No list data (query failed): never purge standby blind, still trim when critical.
         assert_eq!(decide(&stats(16384, 8000), None), Action::None);
         assert_eq!(decide(&stats(16384, 800), None), Action::TrimWorkingSets);

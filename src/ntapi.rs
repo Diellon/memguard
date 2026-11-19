@@ -26,23 +26,23 @@ pub struct NtApi {
     nt_set_timer_res: NtSetTimerResFn,
 }
 
-unsafe impl Send for NtApi {}
-unsafe impl Sync for NtApi {}
-
 impl NtApi {
     pub fn load() -> Option<Self> {
         unsafe {
             let h = GetModuleHandleA(s!("ntdll.dll")).ok()?;
             Some(Self {
-                nt_set_sys_info: std::mem::transmute::<RawFn, NtSetSysInfoFn>(
-                    GetProcAddress(h, s!("NtSetSystemInformation"))?,
-                ),
-                nt_query_sys_info: std::mem::transmute::<RawFn, NtQuerySysInfoFn>(
-                    GetProcAddress(h, s!("NtQuerySystemInformation"))?,
-                ),
-                nt_set_timer_res: std::mem::transmute::<RawFn, NtSetTimerResFn>(
-                    GetProcAddress(h, s!("NtSetTimerResolution"))?,
-                ),
+                nt_set_sys_info: std::mem::transmute::<RawFn, NtSetSysInfoFn>(GetProcAddress(
+                    h,
+                    s!("NtSetSystemInformation"),
+                )?),
+                nt_query_sys_info: std::mem::transmute::<RawFn, NtQuerySysInfoFn>(GetProcAddress(
+                    h,
+                    s!("NtQuerySystemInformation"),
+                )?),
+                nt_set_timer_res: std::mem::transmute::<RawFn, NtSetTimerResFn>(GetProcAddress(
+                    h,
+                    s!("NtSetTimerResolution"),
+                )?),
             })
         }
     }
@@ -135,6 +135,10 @@ impl NtApi {
     pub fn set_timer_resolution(&self, desired_100ns: u32, enable: bool) -> Result<u32, i32> {
         let mut actual: u32 = 0;
         let s = unsafe { (self.nt_set_timer_res)(desired_100ns, enable as u8, &mut actual) };
-        if s >= 0 { Ok(actual) } else { Err(s) }
+        if s >= 0 {
+            Ok(actual)
+        } else {
+            Err(s)
+        }
     }
 }
