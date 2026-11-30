@@ -472,7 +472,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         };
         add(menu, IDM_TIMER, &timer_text, timer > 0, true);
         sep(menu);
-        if !state.elevated {
+        if !state.privs.profile {
             add(menu, IDM_ELEVATE, "Restart as administrator", false, true);
         }
         add(menu, IDM_SETTINGS, "Edit settings…", false, true);

@@ -371,7 +371,7 @@ fn side_text() -> String {
 fn status_text() -> String {
     let state = app::state();
     let cfg = lock(&state.config).clone();
-    let admin = if state.elevated {
+    let admin = if state.privs.profile {
         "Running as administrator".to_string()
     } else {
         "Not administrator: cache cleaning is off (tray menu → Restart as administrator)"

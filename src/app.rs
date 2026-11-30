@@ -47,8 +47,8 @@ pub struct Sample {
 
 pub struct AppState {
     pub nt: ntapi::NtApi,
+    /// What we could enable; `privs.profile` is what "running as administrator" means.
     pub privs: Privs,
-    pub elevated: bool,
     /// The hidden tray window, for posting from worker threads.
     pub hwnd: AtomicIsize,
     /// A purge is running; shared by manual and automatic purges.
@@ -340,7 +340,7 @@ pub fn toggle_autostart() {
     let _ = std::thread::Builder::new()
         .name("autostart".into())
         .spawn(move || {
-            let ok = if state.elevated {
+            let ok = if state.privs.profile {
                 autostart::set(on)
                     .map_err(|e| log::error(format!("autostart: {e}")))
                     .is_ok()
@@ -530,10 +530,13 @@ pub fn run() {
         return;
     }
 
-    let elevated = sys::is_elevated();
+    // "Admin" means holding the privilege the purges need. The token's elevation flag is
+    // not enough: with UAC off, Windows reports even a restricted token as elevated.
+    let privs = sys::enable_privileges();
     let autostart_on = autostart::enabled();
-    // Unelevated launch with the task in place: let the task start us elevated, no UAC.
-    if !elevated && !has(autostart::STARTUP_ARG) && autostart_on && autostart::run_task() {
+    // Launched without admin rights but the task is in place: let the task start us
+    // with them, no UAC prompt.
+    if !privs.profile && !has(autostart::STARTUP_ARG) && autostart_on && autostart::run_task() {
         log::info("handed over to the scheduled task");
         return;
     }
@@ -554,21 +557,19 @@ pub fn run() {
             MB_ICONERROR,
         );
     };
-    let privs = sys::enable_privileges();
     let (cfg, cfg_err) = config::load(&config_path());
     if !config_path().exists() && cfg_err.is_none() {
         // Write the defaults once, so the file is there to edit.
         let _ = config::save(&config_path(), &cfg);
     }
     log::info(format!(
-        "MemGuard {VERSION} started; elevated={elevated} privileges: profile={} quota={} debug={}; autostart={autostart_on}",
-        privs.profile, privs.quota, privs.debug
+        "MemGuard {VERSION} started; elevated={} privileges: profile={} quota={} debug={}; autostart={autostart_on}",
+        sys::is_elevated(), privs.profile, privs.quota, privs.debug
     ));
 
     let state: &'static AppState = STATE.get_or_init(|| AppState {
         nt,
         privs,
-        elevated,
         hwnd: AtomicIsize::new(0),
         busy: AtomicBool::new(false),
         deadline_ms: AtomicU64::new(0),
