@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The first cargo call installs the toolchain pinned in rust-toolchain.toml.
+      - run: cargo fmt --check
+      - run: cargo clippy --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+      - run: cargo test --target x86_64-pc-windows-msvc
+      - run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$v" installer\memguard.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      # Convenience copy of the build; a full artifact quota must not fail CI.
+      - uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: memguard-windows
+          retention-days: 7
+          path: |
+            target/x86_64-pc-windows-msvc/release/memguard.exe
+            target/x86_64-pc-windows-msvc/release/memguard.pdb
+            dist/*.exe
+
+  # The shared logic has no Windows imports and is tested on Linux too.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check

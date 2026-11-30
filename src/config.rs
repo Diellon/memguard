@@ -1,0 +1,205 @@
+//! Settings in %APPDATA%\MemGuard\config.json. Missing keys take their defaults, so old
+//! files keep working; a broken file is set aside, never silently overwritten.
+
+use crate::policy::Thresholds;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Purge on real memory pressure (never under a fullscreen game or on battery).
+    pub auto_purge: bool,
+    /// Trim background apps once when a fullscreen app (a game) takes over.
+    pub trim_on_game_start: bool,
+    pub clean_on_game_exit: bool,
+    pub clean_on_lock: bool,
+    pub clean_on_idle: bool,
+    /// Balloons for finished manual actions. Failures and warnings always show.
+    pub notifications: bool,
+    pub timer_resolution: bool,
+    /// Runs "Trim background apps", e.g. "Ctrl+Alt+Shift+M". Empty turns it off.
+    pub hotkey: String,
+    /// Executable names a trim must never touch, e.g. "game.exe".
+    pub skip_processes: Vec<String>,
+    pub thresholds: Thresholds,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            auto_purge: true,
+            trim_on_game_start: true,
+            clean_on_game_exit: false,
+            clean_on_lock: false,
+            clean_on_idle: false,
+            notifications: true,
+            timer_resolution: false,
+            hotkey: "Ctrl+Alt+Shift+M".into(),
+            skip_processes: Vec::new(),
+            thresholds: Thresholds::default(),
+        }
+    }
+}
+
+impl Config {
+    pub fn from_json(s: &str) -> Result<Self, String> {
+        serde_json::from_str(s).map_err(|e| e.to_string())
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("plain data always serializes")
+    }
+}
+
+/// The config, plus an error to show when the file on disk was unusable.
+pub fn load(path: &Path) -> (Config, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match Config::from_json(&text) {
+            Ok(c) => (c, None),
+            Err(e) => {
+                // Keep the user's edits: move the broken file aside before defaults replace it.
+                let bad = backup_path(path);
+                let moved = std::fs::rename(path, &bad).is_ok();
+                let msg = if moved {
+                    format!("{e}. Saved it as {} and using defaults.", bad.display())
+                } else {
+                    format!("{e}. Using defaults.")
+                };
+                (Config::default(), Some(msg))
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+        Err(e) => (Config::default(), Some(e.to_string())),
+    }
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bad")
+}
+
+/// Write-then-rename, so a crash mid-save never leaves a half-written file.
+pub fn save(path: &Path, c: &Config) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, c.to_json())?;
+    std::fs::rename(tmp, path)
+}
+
+/// Win32 MOD_* bits.
+pub const MOD_ALT: u32 = 1;
+pub const MOD_CONTROL: u32 = 2;
+pub const MOD_SHIFT: u32 = 4;
+pub const MOD_WIN: u32 = 8;
+
+/// "Ctrl+Alt+Shift+M" -> (MOD_* bits, virtual-key code). Needs at least one modifier, so
+/// a hotkey can never swallow plain typing. Keys: A-Z, 0-9, F1-F24.
+pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    let mut mods = 0;
+    let mut vk = None;
+    for part in s.split('+').map(str::trim) {
+        let upper = part.to_ascii_uppercase();
+        let m = match upper.as_str() {
+            "CTRL" | "CONTROL" => MOD_CONTROL,
+            "ALT" => MOD_ALT,
+            "SHIFT" => MOD_SHIFT,
+            "WIN" => MOD_WIN,
+            _ => 0,
+        };
+        if m != 0 {
+            mods |= m;
+            continue;
+        }
+        if vk.is_some() {
+            return None; // two keys
+        }
+        let b = upper.as_bytes();
+        vk = match b {
+            [c] if c.is_ascii_alphanumeric() => Some(*c as u32),
+            [b'F', n @ ..] => {
+                let n: u32 = std::str::from_utf8(n).ok()?.parse().ok()?;
+                (1..=24).contains(&n).then_some(0x70 + n - 1)
+            }
+            _ => None,
+        };
+        vk?;
+    }
+    (mods != 0).then_some((mods, vk?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_keys_take_defaults_and_unknown_keys_are_ignored() {
+        let c = Config::from_json(r#"{"auto_purge": false, "future_key": 1}"#).unwrap();
+        assert!(!c.auto_purge);
+        assert!(c.trim_on_game_start);
+        assert_eq!(c.thresholds, Thresholds::default());
+        let t = Config::from_json(r#"{"thresholds": {"commit_warn_pct": 80}}"#).unwrap();
+        assert_eq!(t.thresholds.commit_warn_pct, 80);
+        assert_eq!(t.thresholds.critical_available_pct, 6);
+    }
+
+    #[test]
+    fn round_trips() {
+        let c = Config {
+            skip_processes: vec!["game.exe".into()],
+            hotkey: String::new(),
+            ..Config::default()
+        };
+        assert_eq!(Config::from_json(&c.to_json()).unwrap(), c);
+    }
+
+    #[test]
+    fn broken_file_is_set_aside_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("memguard-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        assert_eq!(load(&path), (Config::default(), None), "missing file");
+
+        std::fs::write(&path, "{ not json").unwrap();
+        let (c, err) = load(&path);
+        assert_eq!(c, Config::default());
+        assert!(err.unwrap().contains("config.json.bad"));
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            "{ not json"
+        );
+
+        let custom = Config {
+            clean_on_lock: true,
+            ..Config::default()
+        };
+        save(&path, &custom).unwrap();
+        assert_eq!(load(&path), (custom, None));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hotkeys_parse_and_bad_ones_are_rejected() {
+        assert_eq!(
+            parse_hotkey("Ctrl+Alt+Shift+M"),
+            Some((MOD_CONTROL | MOD_ALT | MOD_SHIFT, b'M' as u32))
+        );
+        assert_eq!(parse_hotkey("win + f12"), Some((MOD_WIN, 0x7B)));
+        assert_eq!(parse_hotkey("Ctrl+1"), Some((MOD_CONTROL, b'1' as u32)));
+        assert_eq!(parse_hotkey("Ctrl+F1"), Some((MOD_CONTROL, 0x70)));
+        for bad in [
+            "",
+            "M",
+            "Ctrl",
+            "Ctrl+F25",
+            "Ctrl+F0",
+            "Ctrl+A+B",
+            "Ctrl+Space",
+            "Ctrl+é",
+        ] {
+            assert_eq!(parse_hotkey(bad), None, "{bad:?}");
+        }
+    }
+}
