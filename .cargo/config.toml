@@ -1,0 +1,5 @@
+# Link the C runtime statically: otherwise memguard.exe needs VCRUNTIME140.dll from the
+# Visual C++ redistributable and fails to start on PCs that lack it.
+[target.x86_64-pc-windows-msvc]
+# /IGNORE:4099: the static CRT ships without its PDB; harmless, but noisy on every link.
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/IGNORE:4099"]
