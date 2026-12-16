@@ -266,10 +266,11 @@ impl Report {
             trimmed,
             self.escalated,
             self.duration_ms,
+            // "My Game.exe" must not split the line's key=value tokens.
             if self.foreground.is_empty() {
-                "?"
+                "?".into()
             } else {
-                &self.foreground
+                self.foreground.replace(char::is_whitespace, "_")
             },
             fail
         )
@@ -359,8 +360,10 @@ impl Drop for Busy<'_> {
 pub struct Observed {
     pub stats: MemoryStats,
     pub lists: Option<MemoryLists>,
-    /// A fullscreen app, game or presentation owns the screen.
-    pub fullscreen: bool,
+    /// The process whose fullscreen window (game, video, presentation) owns the screen.
+    pub fullscreen: Option<u32>,
+    /// The game the monitor tracks (`Monitor::game`) is still running.
+    pub game_alive: bool,
     pub on_battery: bool,
     pub idle_ms: u64,
     /// We hold the privilege that standby purges need.
@@ -377,12 +380,21 @@ pub struct Tick {
 /// The automatic side: pressure purges, game start/exit and idle triggers.
 #[derive(Debug, Default)]
 pub struct Monitor {
-    fullscreen: bool,
+    /// A game is a process that held the screen fullscreen for two ticks in a row. It
+    /// stays the game until it exits, so alt-tabbing out and back changes nothing.
+    game: Option<u32>,
+    /// Fullscreen last tick, not yet confirmed as the game.
+    candidate: Option<u32>,
     commit_warned: bool,
     idle: bool,
 }
 
 impl Monitor {
+    /// The pid of the running game, if any.
+    pub fn game(&self) -> Option<u32> {
+        self.game
+    }
+
     pub fn tick(
         &mut self,
         cfg: &Config,
@@ -403,9 +415,18 @@ impl Monitor {
             self.commit_warned = false;
         }
 
-        let game_started = o.fullscreen && !self.fullscreen;
-        let game_ended = !o.fullscreen && self.fullscreen;
-        self.fullscreen = o.fullscreen;
+        let game_ended = self.game.is_some() && !o.game_alive;
+        if game_ended {
+            self.game = None;
+        }
+        let mut game_started = false;
+        match o.fullscreen {
+            Some(pid) if self.game == Some(pid) => self.candidate = None,
+            Some(pid) if self.candidate == Some(pid) => {
+                (self.game, self.candidate, game_started) = (Some(pid), None, true);
+            }
+            other => self.candidate = other,
+        }
         let idle_started = o.idle_ms >= IDLE_MS && !self.idle;
         self.idle = o.idle_ms >= IDLE_MS;
 
@@ -414,12 +435,14 @@ impl Monitor {
             None
         } else if game_started && cfg.trim_on_game_start {
             Some((Kind::Trim, Trigger::GameStart))
+        } else if o.fullscreen.is_some() {
+            None // never purge under a fullscreen app, not even when idle (a cutscene)
         } else if game_ended && cfg.clean_on_game_exit && gentle_ok {
             Some((Kind::Gentle, Trigger::GameExit))
         } else if idle_started && cfg.clean_on_idle && gentle_ok {
             Some((Kind::Gentle, Trigger::Idle))
-        } else if o.fullscreen || now_ms < deadline_ms || !cfg.auto_purge {
-            None // never purge under a running game
+        } else if now_ms < deadline_ms || !cfg.auto_purge {
+            None
         } else {
             match decide(t, &o.stats, o.lists) {
                 Action::TrimBackground => Some((Kind::Trim, Trigger::Pressure)),
@@ -630,8 +653,12 @@ mod tests {
     fn log_line_has_every_measurement() {
         let f = Fake::new(1000);
         let mut r = run(&f, Kind::Standby, Trigger::Pressure, &[]);
-        r.foreground = "game.exe".into();
+        r.foreground = "My Game.exe".into();
         let line = r.log_line();
+        assert!(line
+            .split(' ')
+            .skip(1)
+            .all(|kv| kv.split_once('=').is_some()));
         for part in [
             "kind=Standby",
             "trigger=memory_pressure",
@@ -640,7 +667,7 @@ mod tests {
             "avail=8192->8192",
             "commit=50%->50%",
             "esc=false",
-            "fg=game.exe",
+            "fg=My_Game.exe",
             "fail=-",
         ] {
             assert!(line.contains(part), "{part} missing from {line}");
@@ -725,28 +752,33 @@ mod tests {
         let cfg = Config::default();
         let mut m = Monitor::default();
         let mut o = hogging();
-        o.fullscreen = true;
-        assert_eq!(
-            m.tick(&cfg, &o, 0, 0, 0).job,
-            Some((Kind::Trim, Trigger::GameStart))
-        );
+        o.fullscreen = Some(77);
+        assert_eq!(m.tick(&cfg, &o, 0, 0, 0).job, None, "not confirmed yet");
+        o.game_alive = true;
         assert_eq!(
             m.tick(&cfg, &o, 10, 0, 0).job,
+            Some((Kind::Trim, Trigger::GameStart))
+        );
+        assert_eq!(m.game(), Some(77));
+        assert_eq!(
+            m.tick(&cfg, &o, 20, 0, 0).job,
             None,
             "pressure ignored in game"
         );
         o.stats.available_mb = 100; // even critical
-        assert_eq!(m.tick(&cfg, &o, 20, 0, 0).job, None);
-        o.fullscreen = false;
+        assert_eq!(m.tick(&cfg, &o, 30, 0, 0).job, None);
+        o.fullscreen = None;
+        o.game_alive = false;
         // Game-exit clean is off by default: back to normal pressure handling.
         assert_eq!(
-            m.tick(&cfg, &o, 30, 0, 0).job,
+            m.tick(&cfg, &o, 40, 0, 0).job,
             Some((Kind::Trim, Trigger::Pressure))
         );
+        assert_eq!(m.game(), None);
     }
 
     #[test]
-    fn game_exit_cleans_when_enabled() {
+    fn alt_tabbing_out_and_back_is_not_a_new_game() {
         let cfg = Config {
             clean_on_game_exit: true,
             ..Config::default()
@@ -754,15 +786,64 @@ mod tests {
         let mut m = Monitor::default();
         let mut o = Observed {
             can_purge_cache: true,
-            fullscreen: true,
+            fullscreen: Some(77),
             ..Default::default()
         };
         m.tick(&cfg, &o, 0, 0, 0);
-        o.fullscreen = false;
+        o.game_alive = true;
         assert_eq!(
-            m.tick(&cfg, &o, 10, 0, 0).job,
+            m.tick(&cfg, &o, 1, 0, 0).job,
+            Some((Kind::Trim, Trigger::GameStart))
+        );
+        for t in 2..6 {
+            o.fullscreen = if t % 2 == 0 { None } else { Some(77) };
+            assert_eq!(m.tick(&cfg, &o, t, 0, 0).job, None, "tick {t}");
+        }
+        // A short fullscreen moment of another app (one tick) is no game either.
+        o.fullscreen = Some(88);
+        assert_eq!(m.tick(&cfg, &o, 6, 0, 0).job, None);
+        o.fullscreen = None;
+        assert_eq!(m.tick(&cfg, &o, 7, 0, 0).job, None);
+        assert_eq!(m.game(), Some(77));
+    }
+
+    #[test]
+    fn game_exit_cleans_when_the_game_process_ends() {
+        let cfg = Config {
+            clean_on_game_exit: true,
+            ..Config::default()
+        };
+        let mut m = Monitor::default();
+        let mut o = Observed {
+            can_purge_cache: true,
+            fullscreen: Some(77),
+            ..Default::default()
+        };
+        m.tick(&cfg, &o, 0, 0, 0);
+        o.game_alive = true;
+        m.tick(&cfg, &o, 10, 0, 0);
+        o.fullscreen = None; // alt-tabbed out: the game still runs
+        assert_eq!(m.tick(&cfg, &o, 20, 0, 0).job, None);
+        o.game_alive = false;
+        assert_eq!(
+            m.tick(&cfg, &o, 30, 0, 0).job,
             Some((Kind::Gentle, Trigger::GameExit))
         );
+    }
+
+    #[test]
+    fn idle_clean_never_runs_under_a_fullscreen_app() {
+        let cfg = Config {
+            clean_on_idle: true,
+            ..Config::default()
+        };
+        let o = Observed {
+            can_purge_cache: true,
+            idle_ms: IDLE_MS,
+            fullscreen: Some(77),
+            ..Default::default()
+        };
+        assert_eq!(Monitor::default().tick(&cfg, &o, 0, 0, 0).job, None);
     }
 
     #[test]
@@ -772,12 +853,11 @@ mod tests {
         o.on_battery = true;
         assert_eq!(Monitor::default().tick(&cfg, &o, 0, 0, 0).job, None);
         o.on_battery = false;
-        o.fullscreen = true;
-        assert_eq!(
-            Monitor::default().tick(&cfg, &o, 0, 0, 10).job,
-            None,
-            "paused"
-        );
+        o.fullscreen = Some(77);
+        o.game_alive = true;
+        let mut m = Monitor::default();
+        m.tick(&cfg, &o, 0, 0, 10);
+        assert_eq!(m.tick(&cfg, &o, 1, 0, 10).job, None, "paused");
     }
 
     #[test]

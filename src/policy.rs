@@ -102,7 +102,8 @@ pub fn decide(t: &Thresholds, stats: &MemoryStats, lists: Option<MemoryLists>) -
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ordered from fine to worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Pressure {
     Ok,
     Moderate,
@@ -111,17 +112,26 @@ pub enum Pressure {
     Critical,
 }
 
+/// The worse of available memory and commit charge: plenty of RAM is no comfort when
+/// commit nears its limit and allocations start failing.
 pub fn pressure(t: &Thresholds, s: &MemoryStats) -> Pressure {
-    match s.available_pct() {
+    let available = match s.available_pct() {
         p if p < t.critical_available_pct => Pressure::Critical,
         p if p < LOW_AVAILABLE_PCT => Pressure::Low,
         p if p < MODERATE_AVAILABLE_PCT => Pressure::Moderate,
         _ => Pressure::Ok,
-    }
+    };
+    let commit = match s.commit_pct() {
+        c if c >= t.commit_warn_pct => Pressure::Critical,
+        c if c + 10 >= t.commit_warn_pct => Pressure::Moderate,
+        _ => Pressure::Ok,
+    };
+    available.max(commit)
 }
 
 /// Never trimmed: the kernel's own processes, the compositor and the audio engine
-/// (trimming those causes stutter and crackle), and nameless entries.
+/// (trimming those causes stutter and crackle), the shell and input processes (the
+/// taskbar, Start and typing would lag after a game), Defender, and nameless entries.
 const NEVER_TRIM: &[&str] = &[
     "",
     "system",
@@ -137,10 +147,19 @@ const NEVER_TRIM: &[&str] = &[
     "lsaiso.exe",
     "dwm.exe",
     "audiodg.exe",
+    "explorer.exe",
+    "sihost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "ctfmon.exe",
+    "fontdrvhost.exe",
+    "msmpeng.exe",
 ];
 
-/// Whether a background trim may touch this process. The foreground app (the game) is
-/// always left alone, and so is anything on the user's skip list.
+/// Whether a background trim may touch this process. The foreground app is always left
+/// alone, and so is anything on the skip list (which also holds the running game).
 pub fn trim_allowed(name: &str, pid: u32, own_pid: u32, fg_pid: u32, skip: &[String]) -> bool {
     pid > 4
         && pid != own_pid
@@ -236,6 +255,15 @@ mod tests {
         assert_eq!(at(39), Pressure::Moderate);
         assert_eq!(at(40), Pressure::Ok);
         assert_eq!(pressure(&t, &MemoryStats::default()), Pressure::Ok);
+        // Plenty available, but commit near its limit.
+        assert_eq!(pressure(&t, &stats(8000, 79)), Pressure::Ok);
+        assert_eq!(pressure(&t, &stats(8000, 80)), Pressure::Moderate);
+        assert_eq!(pressure(&t, &stats(8000, 90)), Pressure::Critical);
+        assert_eq!(
+            pressure(&t, &stats(2000, 85)),
+            Pressure::Low,
+            "worse one wins"
+        );
     }
 
     #[test]
@@ -261,6 +289,7 @@ mod tests {
         assert!(!ok("memguard.exe", 100), "ourselves");
         assert!(!ok("System", 4));
         assert!(!ok("DWM.EXE", 300));
+        assert!(!ok("explorer.exe", 300));
         assert!(!ok("game.exe", 300), "skip list, any case");
         assert!(!ok("", 300));
     }

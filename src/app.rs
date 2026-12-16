@@ -64,6 +64,8 @@ pub struct AppState {
     pub history: Mutex<VecDeque<Report>>,
     pub notices: Mutex<Vec<Notice>>,
     pub leaks: Mutex<Vec<Leak>>,
+    /// Exe name of the running game: no trim touches it, even when it is not in front.
+    pub game: Mutex<Option<String>>,
     /// Last good samples, newest last (a failed query keeps the previous one).
     pub samples: Mutex<VecDeque<Sample>>,
     /// Registered messages; 0 if registration failed (then never matched).
@@ -111,11 +113,20 @@ pub fn execute(state: &AppState, kind: Kind, trigger: Trigger) -> Option<Report>
         ));
         return None;
     };
+    let Some(_purge) = PurgeLock::acquire() else {
+        log::info(format!(
+            "{} ({}) skipped: a command-line purge is running",
+            kind.label(),
+            trigger.label()
+        ));
+        return None;
+    };
     refresh_ui(state); // shows "Cleaning…"
-    let (skip, notifications) = {
+    let (mut skip, notifications) = {
         let c = lock(&state.config);
         (c.skip_processes.clone(), c.notifications)
     };
+    skip.extend(lock(&state.game).clone());
     let foreground = sys::process_name(sys::foreground_pid());
     let mut r = cleaner::run(&WinSys(&state.nt), kind, trigger, &skip);
     r.foreground = foreground;
@@ -141,6 +152,33 @@ pub fn execute(state: &AppState, kind: Kind, trigger: Trigger) -> Option<Report>
         refresh_ui(state);
     }
     Some(r)
+}
+
+/// Held during every purge, so the tray app and `--purge` never run one at the same time.
+struct PurgeLock(HANDLE);
+
+impl PurgeLock {
+    fn acquire() -> Option<Self> {
+        unsafe {
+            // Err: an elevated instance holds it and we may not open it, so it is busy too.
+            let h = CreateMutexW(None, false, w!("MemGuardPurge")).ok()?;
+            if matches!(WaitForSingleObject(h, 0), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                Some(Self(h))
+            } else {
+                let _ = CloseHandle(h);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for PurgeLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
 pub fn kind_name(kind: Kind) -> &'static str {
@@ -190,17 +228,35 @@ fn monitor(state: &'static AppState) {
         };
         let now = sys::now_ms();
         let cfg = lock(&state.config).clone();
+        // ~1 ms on a busy machine; tells whether the game still runs, and feeds the leak check.
+        let procs = ntapi::processes();
         if let Some(stats) = sys::memory_stats() {
+            let own = std::process::id();
             let o = Observed {
                 stats,
                 lists: ntapi::memory_lists(),
-                fullscreen: sys::fullscreen(),
+                fullscreen: sys::fullscreen_pid().filter(|&p| p != own),
+                // shortcut: a pid reused within one 5 s tick reads as the game still running.
+                game_alive: mon.game().is_some_and(|g| procs.iter().any(|p| p.pid == g)),
                 on_battery: sys::on_battery(),
                 idle_ms: sys::idle_ms(),
                 can_purge_cache: state.privs.profile,
             };
             let deadline = state.deadline_ms.load(Relaxed);
+            let was = mon.game();
             let tick = mon.tick(&cfg, &o, now, deadline, state.paused_until_ms.load(Relaxed));
+            if mon.game() != was {
+                let name = mon
+                    .game()
+                    .and_then(|g| procs.iter().find(|p| p.pid == g))
+                    .map(|p| p.name.clone());
+                match (&name, was) {
+                    (Some(n), _) => log::info(format!("game: {n} (protected from trims)")),
+                    (None, Some(pid)) => log::info(format!("game exited (pid {pid})")),
+                    _ => {}
+                }
+                *lock(&state.game) = name;
+            }
             if let Some(pct) = tick.commit_warning {
                 log::warn(format!("commit charge at {pct}%"));
                 notify(
@@ -219,7 +275,6 @@ fn monitor(state: &'static AppState) {
         }
         if now >= next_leak_sample {
             next_leak_sample = now + LEAK_SAMPLE_MS;
-            let procs = ntapi::processes();
             let fresh = leaks.sample(
                 procs
                     .iter()
@@ -268,6 +323,19 @@ fn spawn_monitor(state: &'static AppState) {
     if let Err(e) = spawned {
         log::error(format!("could not start monitor: {e}"));
     }
+}
+
+/// Runs a window procedure body. A panic must not unwind into Windows (that aborts the
+/// process): the panic hook logs it, and the message gets default handling.
+pub fn guarded(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    body: unsafe fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+) -> LRESULT {
+    std::panic::catch_unwind(|| unsafe { body(hwnd, msg, wp, lp) })
+        .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
 }
 
 /// Re-reads the file first, so edits made in it since startup are not overwritten.
@@ -430,6 +498,7 @@ const USAGE: &str = "Usage: memguard.exe [option]
                          run one purge, print the result and exit (needs admin,
                          except trim, which then reaches only your own apps)
   --autostart on|off     create or delete the \"Start with Windows\" task (admin)
+  --version              print the version
   --help                 show this text";
 
 /// Command-line modes. Returns the exit code when the process should exit.
@@ -443,6 +512,10 @@ fn command_line(args: &[String]) -> Option<i32> {
             };
             let Some(nt) = ntapi::NtApi::load() else {
                 console("This Windows version lacks the NT APIs MemGuard needs.");
+                return Some(1);
+            };
+            let Some(_purge) = PurgeLock::acquire() else {
+                console("Another purge is running; try again in a moment.");
                 return Some(1);
             };
             let privs = sys::enable_privileges();
@@ -490,22 +563,31 @@ fn command_line(args: &[String]) -> Option<i32> {
             console(USAGE);
             Some(0)
         }
-        _ => None, // --startup / --replace: handled by run()
+        "--version" | "-V" => {
+            console(&format!("MemGuard {VERSION}"));
+            Some(0)
+        }
+        a if a == autostart::STARTUP_ARG || a == "--replace" => None, // handled by run()
+        _ => {
+            console(USAGE);
+            Some(2)
+        }
     }
 }
 
 pub fn run() {
     std::panic::set_hook(Box::new(|info| {
         log::error(format!("panic: {info}"));
-        if std::thread::current().name() == Some("main") {
-            message(&format!("MemGuard crashed:\n{info}"), MB_ICONERROR);
-        } else if let Some(state) = STATE.get() {
+        let window = STATE.get().filter(|s| s.hwnd.load(Relaxed) != 0);
+        if let Some(state) = window {
             notify(
                 state,
                 "MemGuard hit an error",
                 "It recovered. Details are in the log.",
                 true,
             );
+        } else if std::thread::current().name() == Some("main") {
+            message(&format!("MemGuard crashed:\n{info}"), MB_ICONERROR);
         }
     }));
     log::init();
@@ -558,8 +640,9 @@ pub fn run() {
         );
     };
     let (cfg, cfg_err) = config::load(&config_path());
-    if !config_path().exists() && cfg_err.is_none() {
-        // Write the defaults once, so the file is there to edit.
+    if !config_path().exists() {
+        // Write the defaults, so the file is there to edit. A broken file was moved to
+        // config.json.bad first, so this never overwrites the user's edits.
         let _ = config::save(&config_path(), &cfg);
     }
     log::info(format!(
@@ -580,6 +663,7 @@ pub fn run() {
         history: Mutex::new(VecDeque::new()),
         notices: Mutex::new(Vec::new()),
         leaks: Mutex::new(Vec::new()),
+        game: Mutex::new(None),
         samples: Mutex::new(VecDeque::new()),
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         show_msg,

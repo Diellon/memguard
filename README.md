@@ -20,10 +20,12 @@ So a cleaner that empties the cache mostly makes Windows read those files from d
 again. For a game that means longer loads and stutter, not more FPS. MemGuard works
 around that:
 
-- **When a game starts**, it trims background apps (browsers, chat, launchers) so the
-  game can take their memory. The game itself is skipped.
+- **When a game starts** (an app stays fullscreen for about 10 seconds), it trims
+  background apps (browsers, chat, launchers) so the game can take their memory. The game
+  is never trimmed until it exits, even while you alt-tab out, and alt-tabbing back does
+  not count as a new game.
 - **During a game** it only shows pressure: no automatic purge runs while a fullscreen
-  app owns the screen.
+  app owns the screen, idle or not.
 - **After a game, when idle or when you lock the PC** (all optional, off by default) it
   runs a gentle cache clean, when nobody notices.
 - **Always** it shows in use, cached, free and commit, so you can see why memory looks
@@ -64,7 +66,8 @@ installer puts it there for you.
 - **Right-click** for the menu. With the keyboard: Win+B, arrow to the icon, then Enter
   (dashboard) or Shift+F10 (menu).
 - The shield's color shows pressure: green is fine, yellow is under 40% available,
-  orange under 20%, red under 6% (MemGuard then trims background apps).
+  orange under 20%, red under 6% (MemGuard then trims background apps). Commit charge
+  counts too: yellow from 80% of the commit limit, red from 90%.
 - Windows 11 hides new tray icons in the ^ overflow. To keep it visible: Settings →
   Personalization → Taskbar → Other system tray icons → MemGuard.
 
@@ -73,7 +76,7 @@ installer puts it there for you.
 | Action | What it does | When it runs |
 |---|---|---|
 | **Gentle clean** | Drops only low-priority cached pages. | Tray menu, dashboard; optionally after a game, when idle or when locked. |
-| **Trim background apps** | Empties the working sets of every app except the one in front (the game), the compositor (dwm.exe), the audio engine, system processes and your skip list. Their pages move to the cache and come back cheaply if needed. | Tray menu, dashboard, hotkey Ctrl+Alt+Shift+M, once when a game goes fullscreen, and automatically when available memory is critical. |
+| **Trim background apps** | Empties the working sets of every app except the one in front, the running game, the compositor (dwm.exe), the audio engine, the shell (Explorer, Start, search, typing), Defender, system processes and your skip list. Their pages move to the cache and come back cheaply if needed. | Tray menu, dashboard, hotkey Ctrl+Alt+Shift+M, once when a game goes fullscreen, and automatically when available memory is critical. |
 | **Deep clean** | Everything: flushes the file cache and the whole standby list, empties every working set (the game's too) and writes out modified pages. Expect stutter and longer loads afterwards. | Manual only. Asks first when a fullscreen app is running. |
 
 The automatic purge on memory pressure is a gentle clean that falls back to the whole
@@ -103,13 +106,14 @@ leak is found.
 `%APPDATA%\MemGuard\config.json` is created on first run; open it from the tray menu
 (*Edit settings…*). MemGuard picks up saved changes while it runs. If the file can't be
 read, the current settings stay, and a broken file found at startup is kept as
-`config.json.bad`.
+`config.json.bad` and replaced with the defaults. Thresholds outside a sane range are
+clamped (for example `critical_available_pct` to at most 20).
 
 | Key | Default | Meaning |
 |---|---|---|
 | `auto_purge` | `true` | Purge on real memory pressure (see above). |
 | `trim_on_game_start` | `true` | Trim background apps once when a fullscreen app takes over. |
-| `clean_on_game_exit` | `false` | Gentle clean when the fullscreen app goes away. |
+| `clean_on_game_exit` | `false` | Gentle clean when the game's process exits. |
 | `clean_on_lock` | `false` | Gentle clean when you lock the PC. |
 | `clean_on_idle` | `false` | Gentle clean after 10 minutes without input. |
 | `notifications` | `true` | Notify when an action you started finishes. Failures and warnings always show. |
@@ -127,6 +131,7 @@ read, the current settings stay, and a broken file found at startup is kept as
 ```
 memguard.exe --purge gentle|standby|trim|deep   run one purge, print the result, exit
 memguard.exe --autostart on|off                 create or delete the Start with Windows task
+memguard.exe --version
 memguard.exe --help
 ```
 
@@ -165,7 +170,7 @@ moves; they are not a gaming benchmark.
 ## Caveats
 
 - **Anti-cheat.** A trim calls `EmptyWorkingSet` on other processes; it never reads or
-  writes their memory, and it skips the game in front. The cache purges use undocumented
+  writes their memory, and it skips the running game. The cache purges use undocumented
   but long-standing NT calls, the same ones Mem Reduct and ISLC use. None of this has been
   tried with games behind anti-cheat (EAC, BattlEye, Vanguard): add such a game to
   `skip_processes` to be safe.

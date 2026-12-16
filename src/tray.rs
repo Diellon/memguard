@@ -17,6 +17,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
@@ -117,6 +118,7 @@ pub fn start(hwnd: HWND, cfg: &Config) {
     }
     register_hotkey(hwnd, &cfg.hotkey);
     remember_config_mtime();
+    sample();
     refresh(hwnd);
 }
 
@@ -134,10 +136,10 @@ pub fn resource(id: u16) -> PCWSTR {
     PCWSTR(id as usize as *const u16)
 }
 
-/// Loads an icon resource at the small-icon size for the current DPI.
-pub fn load_icon(id: u16, metric: SYSTEM_METRICS_INDEX) -> HICON {
+/// Loads an icon resource at the small-icon size for the window's current DPI.
+fn load_icon(id: u16, hwnd: HWND) -> HICON {
     unsafe {
-        let size = GetSystemMetrics(metric);
+        let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd));
         let Ok(module) = GetModuleHandleW(None) else {
             return HICON::default();
         };
@@ -174,12 +176,11 @@ fn copy_wide(dst: &mut [u16], text: &str) {
     dst[units.len()] = 0;
 }
 
-/// Samples memory and updates the tooltip and icon, talking to Explorer only when one
-/// of them changed.
-pub fn refresh(hwnd: HWND) {
-    let state = app::state();
+/// Adds a graph sample. Only the UI timer calls this, so the graph holds one sample per
+/// tick and really spans five minutes.
+fn sample() {
     if let Some(stats) = sys::memory_stats() {
-        let mut s = lock(&state.samples);
+        let mut s = lock(&app::state().samples);
         if s.len() == app::SAMPLES {
             s.pop_front();
         }
@@ -188,6 +189,12 @@ pub fn refresh(hwnd: HWND) {
             lists: ntapi::memory_lists(),
         });
     }
+}
+
+/// Updates the tooltip, icon and dashboard from the latest sample, talking to Explorer
+/// only when the tooltip or icon changed.
+pub fn refresh(hwnd: HWND) {
+    let state = app::state();
     let last = lock(&state.samples).back().copied();
     if let Some(last) = last {
         update_icon(hwnd, &last);
@@ -228,7 +235,7 @@ fn update_icon(hwnd: HWND, last: &Sample) {
     copy_wide(&mut n.szTip, &tip);
     if !added || !same.1 {
         n.uFlags |= NIF_ICON;
-        n.hIcon = load_icon(icon_id(level), SM_CXSMICON);
+        n.hIcon = load_icon(icon_id(level), hwnd);
     }
     let ok = unsafe {
         if added {
@@ -284,26 +291,35 @@ fn show_notices(hwnd: HWND) {
     }
 }
 
+/// Remembers the hotkey only once it is registered, so a failed one is retried on the
+/// next settings change and the menu shows only a hotkey that works.
 fn register_hotkey(hwnd: HWND, spec: &str) {
-    TRAY.with(|t| t.borrow_mut().hotkey = spec.to_string());
+    TRAY.with(|t| t.borrow_mut().hotkey.clear());
     unsafe {
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID);
     }
     if spec.trim().is_empty() {
         return;
     }
-    let Some((mods, vk)) = config::parse_hotkey(spec) else {
-        log::warn(format!(
-            "hotkey {spec:?} is not valid; use e.g. Ctrl+Alt+Shift+M"
-        ));
-        return;
+    let problem = match config::parse_hotkey(spec) {
+        None => format!("{spec:?} is not a valid hotkey; use e.g. Ctrl+Alt+Shift+M."),
+        Some((mods, vk)) => {
+            match unsafe {
+                RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk)
+            } {
+                Ok(()) => {
+                    log::info(format!("hotkey {spec} registered"));
+                    TRAY.with(|t| t.borrow_mut().hotkey = spec.to_string());
+                    return;
+                }
+                Err(e) => {
+                    format!("{spec} is taken by another app ({e}). Pick another in the settings.")
+                }
+            }
+        }
     };
-    match unsafe { RegisterHotKey(hwnd, HOTKEY_ID, HOT_KEY_MODIFIERS(mods) | MOD_NOREPEAT, vk) } {
-        Ok(()) => log::info(format!("hotkey {spec} registered")),
-        Err(e) => log::warn(format!(
-            "hotkey {spec} unavailable (another app has it?): {e}"
-        )),
-    }
+    log::warn(format!("hotkey: {problem}"));
+    app::notify(app::state(), "Hotkey not set", &problem, true);
 }
 
 /// Side effects of a settings change.
@@ -403,7 +419,13 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
             needs_admin("Gentle clean")
         };
         add(menu, IDM_GENTLE, &gentle, false, !busy && admin);
-        add(menu, IDM_TRIM, "Trim background apps", false, !busy);
+        let hotkey = TRAY.with(|t| t.borrow().hotkey.clone());
+        let trim = if hotkey.is_empty() {
+            "Trim background apps".into()
+        } else {
+            format!("Trim background apps\t{hotkey}")
+        };
+        add(menu, IDM_TRIM, &trim, false, !busy);
         add(
             menu,
             IDM_DEEP,
@@ -590,10 +612,15 @@ pub fn command(hwnd: HWND, id: usize) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    app::guarded(hwnd, msg, wp, lp, handle)
+}
+
+unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let state = app::state();
     match msg {
         WM_TIMER if wp.0 == TIMER_UI => {
             reload_config_if_changed(hwnd);
+            sample();
             refresh(hwnd);
         }
         WM_APP_NOTICE => {

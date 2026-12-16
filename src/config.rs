@@ -43,8 +43,17 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Parses and clamps every threshold into a range that can't misbehave (e.g. a
+    /// critical level of 100% would trim nonstop).
     pub fn from_json(s: &str) -> Result<Self, String> {
-        serde_json::from_str(s).map_err(|e| e.to_string())
+        let mut c: Config = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        let t = &mut c.thresholds;
+        t.critical_available_pct = t.critical_available_pct.min(20);
+        t.free_low_pct = t.free_low_pct.clamp(0.0, 10.0);
+        t.standby_big_pct = t.standby_big_pct.min(100);
+        t.commit_pressure_pct = t.commit_pressure_pct.min(100);
+        t.commit_warn_pct = t.commit_warn_pct.clamp(50, 100);
+        Ok(c)
     }
 
     pub fn to_json(&self) -> String {
@@ -142,6 +151,26 @@ mod tests {
         let t = Config::from_json(r#"{"thresholds": {"commit_warn_pct": 80}}"#).unwrap();
         assert_eq!(t.thresholds.commit_warn_pct, 80);
         assert_eq!(t.thresholds.critical_available_pct, 6);
+    }
+
+    #[test]
+    fn thresholds_are_clamped() {
+        let c = Config::from_json(
+            r#"{"thresholds": {"critical_available_pct": 100, "free_low_pct": -1,
+                "standby_big_pct": 500, "commit_pressure_pct": 101, "commit_warn_pct": 0}}"#,
+        )
+        .unwrap();
+        let t = c.thresholds;
+        assert_eq!(t.critical_available_pct, 20);
+        assert_eq!(t.free_low_pct, 0.0);
+        assert_eq!(t.standby_big_pct, 100);
+        assert_eq!(t.commit_pressure_pct, 100);
+        assert_eq!(t.commit_warn_pct, 50);
+        assert_eq!(
+            Config::from_json("{}").unwrap(),
+            Config::default(),
+            "defaults are in range"
+        );
     }
 
     #[test]

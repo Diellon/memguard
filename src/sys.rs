@@ -9,6 +9,9 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
+};
 use windows::Win32::Security::*;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::ProcessStatus::{
@@ -20,7 +23,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINF
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+};
 
 /// Monotonic milliseconds since startup.
 pub fn now_ms() -> u64 {
@@ -50,6 +55,32 @@ pub fn fullscreen() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| {
         s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE
     })
+}
+
+/// The process whose foreground window covers its whole monitor while Windows reports a
+/// fullscreen app. Both must hold: the shell's flag describes the screen, not the window
+/// in front, and stays set while a topmost fullscreen window sits behind a normal one.
+pub fn fullscreen_pid() -> Option<u32> {
+    if !fullscreen() {
+        return None;
+    }
+    unsafe {
+        let w = GetForegroundWindow();
+        let mut r = RECT::default();
+        GetWindowRect(w, &mut r).ok()?;
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(MonitorFromWindow(w, MONITOR_DEFAULTTONULL), &mut mi).as_bool() {
+            return None;
+        }
+        let m = mi.rcMonitor;
+        if r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom {
+            return None;
+        }
+    }
+    Some(foreground_pid()).filter(|&p| p != 0)
 }
 
 pub fn on_battery() -> bool {

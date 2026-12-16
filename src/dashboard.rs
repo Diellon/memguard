@@ -354,7 +354,8 @@ fn side_text() -> String {
         t += "  none yet\n";
     }
     let now = crate::sys::now_ms();
-    for r in history.iter().rev().take(4) {
+    // Three, not four: 20 lines fit the panel's height; 22 could cut the last one off.
+    for r in history.iter().rev().take(3) {
         t += &format!(
             "{} {} ({}) {}\n      {}, {} ms\n",
             r.time,
@@ -559,6 +560,10 @@ fn paint(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    app::guarded(hwnd, msg, wp, lp, handle)
+}
+
+unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => paint(hwnd),
         WM_COMMAND => {

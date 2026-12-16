@@ -127,23 +127,36 @@ pub fn set(on: bool) -> Result<(), String> {
             r
         };
     }
-    let path = std::env::temp_dir().join(format!("memguard-task-{}.xml", std::process::id()));
-    // schtasks wants the file in UTF-16 with a byte-order mark.
-    let mut bytes = vec![0xFF, 0xFE];
-    bytes.extend(
-        task_xml(&exe(), &user())
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes),
-    );
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    let r = failure(schtasks(&[
-        "/Create",
-        "/TN",
-        TASK,
-        "/XML",
-        &path.display().to_string(),
-        "/F",
-    ]));
-    let _ = std::fs::remove_file(path);
-    r
+    register(&task_xml(&exe(), &user())).map_err(|e| e.message())
+}
+
+/// Registers the task through the Task Scheduler COM API. No XML file: a file an
+/// elevated process writes where the user can write could be swapped before it is read.
+fn register(xml: &str) -> windows::core::Result<()> {
+    use windows::core::{BSTR, VARIANT};
+    use windows::Win32::System::Com::*;
+    use windows::Win32::System::TaskScheduler::*;
+    unsafe {
+        // Fails harmlessly if this thread already joined an apartment; COM works either way.
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let r = (|| {
+            let none = VARIANT::default();
+            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            svc.Connect(&none, &none, &none, &none)?;
+            svc.GetFolder(&BSTR::from("\\"))?.RegisterTask(
+                &BSTR::from(TASK),
+                &BSTR::from(xml),
+                TASK_CREATE_OR_UPDATE.0,
+                &none, // the principal comes from the XML
+                &none,
+                TASK_LOGON_INTERACTIVE_TOKEN,
+                &none,
+            )?;
+            Ok(())
+        })();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        r
+    }
 }
