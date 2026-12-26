@@ -1,20 +1,32 @@
 //! "Start with Windows" as a scheduled task. The task starts MemGuard elevated at logon
 //! with no UAC prompt, and an unelevated launch hands over to it.
 
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Output};
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::core::{Result, BSTR, VARIANT};
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::TaskScheduler::*;
 
 const TASK: &str = "MemGuard";
 /// Passed by the task, so a task-started instance never tries to hand over again.
 pub const STARTUP_ARG: &str = "--startup";
 
-fn schtasks(args: &[&str]) -> Option<Output> {
-    Command::new("schtasks")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .output()
-        .ok()
+/// Runs `f` on the Task Scheduler's root folder. `f` must not return COM objects: they
+/// would be released after COM is shut down here, which crashes.
+fn with_tasks<T>(f: impl FnOnce(&ITaskFolder) -> Result<T>) -> Result<T> {
+    unsafe {
+        // Fails harmlessly if this thread already joined an apartment; COM works either way.
+        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let r = (|| {
+            let none = VARIANT::default();
+            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            svc.Connect(&none, &none, &none, &none)?;
+            f(&svc.GetFolder(&BSTR::from("\\"))?)
+        })();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        r
+    }
 }
 
 pub fn exe() -> String {
@@ -30,33 +42,25 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// schtasks prints its XML as UTF-16 on some systems and in the ANSI code page on others.
-fn decode(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.get(1) == Some(&0) {
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-}
-
-/// The task exists and starts this exe (not an older copy somewhere else).
+/// The task is there, switched on, and starts this exe (not an older copy somewhere else).
 pub fn enabled() -> bool {
-    let Some(out) = schtasks(&["/Query", "/TN", TASK, "/XML"]) else {
-        return false;
-    };
     let target = format!("<Command>{}</Command>", xml_escape(&exe())).to_lowercase();
-    out.status.success() && decode(&out.stdout).to_lowercase().contains(&target)
+    with_tasks(|folder| unsafe {
+        let task = folder.GetTask(&BSTR::from(TASK))?;
+        Ok(task.Enabled()?.as_bool() && task.Xml()?.to_string().to_lowercase().contains(&target))
+    })
+    .unwrap_or(false)
 }
 
 /// Starts the elevated instance through the task.
 pub fn run_task() -> bool {
-    schtasks(&["/Run", "/TN", TASK]).is_some_and(|o| o.status.success())
+    with_tasks(|folder| unsafe {
+        folder
+            .GetTask(&BSTR::from(TASK))?
+            .Run(&VARIANT::default())?;
+        Ok(())
+    })
+    .is_ok()
 }
 
 fn user() -> String {
@@ -106,57 +110,29 @@ fn task_xml(exe: &str, user: &str) -> String {
     )
 }
 
-fn failure(out: Option<Output>) -> Result<(), String> {
-    match out {
-        Some(o) if o.status.success() => Ok(()),
-        Some(o) => Err(decode(&o.stderr).trim().to_string()),
-        None => Err("could not run schtasks".into()),
-    }
-}
-
 /// Creates or deletes the task. Needs administrator rights.
-pub fn set(on: bool) -> Result<(), String> {
-    if !on {
-        let r = failure(schtasks(&["/Delete", "/TN", TASK, "/F"]));
-        // Already gone is fine.
-        return if r.is_err()
-            && schtasks(&["/Query", "/TN", TASK]).is_some_and(|o| !o.status.success())
-        {
-            Ok(())
-        } else {
-            r
-        };
-    }
-    register(&task_xml(&exe(), &user())).map_err(|e| e.message())
-}
-
-/// Registers the task through the Task Scheduler COM API. No XML file: a file an
-/// elevated process writes where the user can write could be swapped before it is read.
-fn register(xml: &str) -> windows::core::Result<()> {
-    use windows::core::{BSTR, VARIANT};
-    use windows::Win32::System::Com::*;
-    use windows::Win32::System::TaskScheduler::*;
-    unsafe {
-        // Fails harmlessly if this thread already joined an apartment; COM works either way.
-        let init = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let r = (|| {
-            let none = VARIANT::default();
-            let svc: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
-            svc.Connect(&none, &none, &none, &none)?;
-            svc.GetFolder(&BSTR::from("\\"))?.RegisterTask(
-                &BSTR::from(TASK),
-                &BSTR::from(xml),
-                TASK_CREATE_OR_UPDATE.0,
-                &none, // the principal comes from the XML
-                &none,
-                TASK_LOGON_INTERACTIVE_TOKEN,
-                &none,
-            )?;
-            Ok(())
-        })();
-        if init.is_ok() {
-            CoUninitialize();
+pub fn set(on: bool) -> std::result::Result<(), String> {
+    with_tasks(|folder| unsafe {
+        if !on {
+            return match folder.DeleteTask(&BSTR::from(TASK), 0) {
+                // Already gone is fine.
+                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
+                r => r,
+            };
         }
-        r
-    }
+        let none = VARIANT::default();
+        // The XML goes in directly, not through a file: a file an elevated process writes
+        // where the user can write could be swapped before it is read.
+        folder.RegisterTask(
+            &BSTR::from(TASK),
+            &BSTR::from(task_xml(&exe(), &user())),
+            TASK_CREATE_OR_UPDATE.0,
+            &none, // the principal comes from the XML
+            &none,
+            TASK_LOGON_INTERACTIVE_TOKEN,
+            &none,
+        )?;
+        Ok(())
+    })
+    .map_err(|e| e.message())
 }

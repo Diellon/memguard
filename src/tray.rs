@@ -243,7 +243,10 @@ fn update_icon(hwnd: HWND, last: &Sample) {
         } else {
             n.uFlags |= NIF_MESSAGE;
             n.uCallbackMessage = WM_TRAYICON;
-            let ok = Shell_NotifyIconW(NIM_ADD, &n).as_bool();
+            // At a busy logon NIM_ADD can time out although Explorer adds the icon. Every
+            // later NIM_ADD then fails, but NIM_MODIFY works.
+            let ok = Shell_NotifyIconW(NIM_ADD, &n).as_bool()
+                || Shell_NotifyIconW(NIM_MODIFY, &n).as_bool();
             if ok {
                 // Version 4: right-click arrives as WM_CONTEXTMENU, keyboard works too.
                 let mut v = nid(hwnd);
@@ -437,7 +440,7 @@ fn show_menu(hwnd: HWND, x: i32, y: i32) {
         add(
             auto,
             IDM_AUTO_PURGE,
-            "Purge on memory pressure",
+            "Trim background apps when memory is very low",
             cfg.auto_purge,
             true,
         );

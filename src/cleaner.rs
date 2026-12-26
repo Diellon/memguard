@@ -7,11 +7,12 @@ use crate::policy::{decide, Action, MemoryLists, MemoryStats};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-/// An automatic purge that gains less than this is treated as useless.
-pub const MIN_GAIN_MB: u64 = 100;
 /// The automatic standby purge drops the whole cache only if the gentle pass freed less.
 pub const ESCALATE_BELOW_MB: u64 = 64;
 pub const COOLDOWN_MS: u64 = 60_000;
+/// Wait after a pressure purge. If memory is short again soon after, the purge did not
+/// help: apps are pulling their pages back, and trimming them every minute only makes
+/// that slower (measured: 1.5 GB trimmed, available memory unchanged).
 pub const BACKOFF_MS: u64 = 300_000;
 pub const IDLE_MS: u64 = 10 * 60_000;
 /// A commit warning re-arms once commit drops this many points below the warning level.
@@ -171,14 +172,6 @@ impl Report {
         Some(self.after.available_mb? as i64 - self.before.available_mb? as i64)
     }
 
-    /// What the scheduler judges usefulness by: the number the action was meant to move.
-    pub fn gain_mb(&self) -> u64 {
-        match self.kind {
-            Kind::Trim => self.trimmed.map_or(0, |t| t.mb),
-            _ => delta(self.before.free_mb, self.after.free_mb).unwrap_or(0),
-        }
-    }
-
     /// A few words for the tooltip and history.
     pub fn short(&self) -> String {
         let avail = self.available_delta_mb().map(signed_mb);
@@ -331,8 +324,7 @@ pub fn run(sys: &impl Sys, kind: Kind, trigger: Trigger, skip: &[String]) -> Rep
 /// When the next automatic purge may run. Shared by manual and automatic purges, so
 /// the two can never run back to back.
 pub fn next_deadline(r: &Report, now_ms: u64) -> u64 {
-    // A pressure purge that barely helped would barely help again: wait much longer.
-    let wait = if r.trigger == Trigger::Pressure && r.gain_mb() < MIN_GAIN_MB {
+    let wait = if r.trigger == Trigger::Pressure {
         BACKOFF_MS
     } else {
         COOLDOWN_MS
@@ -356,14 +348,17 @@ impl Drop for Busy<'_> {
 }
 
 /// What the monitor saw this tick.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Observed {
     pub stats: MemoryStats,
     pub lists: Option<MemoryLists>,
     /// The process whose fullscreen window (game, video, presentation) owns the screen.
     pub fullscreen: Option<u32>,
-    /// The game the monitor tracks (`Monitor::game`) is still running.
-    pub game_alive: bool,
+    /// That app is a browser, a player or part of Windows: still nothing to purge under,
+    /// but not a game.
+    pub not_a_game: bool,
+    /// The pid of every running process.
+    pub running: Vec<u32>,
     pub on_battery: bool,
     pub idle_ms: u64,
     /// We hold the privilege that standby purges need.
@@ -381,8 +376,9 @@ pub struct Tick {
 #[derive(Debug, Default)]
 pub struct Monitor {
     /// A game is a process that held the screen fullscreen for two ticks in a row. It
-    /// stays the game until it exits, so alt-tabbing out and back changes nothing.
-    game: Option<u32>,
+    /// stays one until it exits, so alt-tabbing out and back changes nothing, not even
+    /// when another app went fullscreen in between.
+    games: Vec<u32>,
     /// Fullscreen last tick, not yet confirmed as the game.
     candidate: Option<u32>,
     commit_warned: bool,
@@ -390,9 +386,9 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    /// The pid of the running game, if any.
-    pub fn game(&self) -> Option<u32> {
-        self.game
+    /// The pids of the running games, oldest first.
+    pub fn games(&self) -> &[u32] {
+        &self.games
     }
 
     pub fn tick(
@@ -415,15 +411,15 @@ impl Monitor {
             self.commit_warned = false;
         }
 
-        let game_ended = self.game.is_some() && !o.game_alive;
-        if game_ended {
-            self.game = None;
-        }
+        let had_game = !self.games.is_empty();
+        self.games.retain(|pid| o.running.contains(pid));
+        let game_ended = had_game && self.games.is_empty();
         let mut game_started = false;
-        match o.fullscreen {
-            Some(pid) if self.game == Some(pid) => self.candidate = None,
+        match o.fullscreen.filter(|_| !o.not_a_game) {
+            Some(pid) if self.games.contains(&pid) => self.candidate = None,
             Some(pid) if self.candidate == Some(pid) => {
-                (self.game, self.candidate, game_started) = (Some(pid), None, true);
+                self.games.push(pid);
+                (self.candidate, game_started) = (None, true);
             }
             other => self.candidate = other,
         }
@@ -446,7 +442,9 @@ impl Monitor {
         } else {
             match decide(t, &o.stats, o.lists) {
                 Action::TrimBackground => Some((Kind::Trim, Trigger::Pressure)),
-                Action::PurgeStandby if gentle_ok => Some((Kind::Standby, Trigger::Pressure)),
+                Action::PurgeStandby if gentle_ok && cfg.auto_purge_cache => {
+                    Some((Kind::Standby, Trigger::Pressure))
+                }
                 _ => None,
             }
         };
@@ -612,7 +610,6 @@ mod tests {
         assert_eq!(r.cache_cleared_mb(), Some(1000));
         // Standby already counts as available: purging it does not raise availability.
         assert_eq!(r.available_delta_mb(), Some(0));
-        assert_eq!(r.gain_mb(), 1000);
         assert_eq!(r.short(), "cleared 1000 MB");
         assert!(r
             .summary()
@@ -643,7 +640,6 @@ mod tests {
                 denied: 3
             })
         );
-        assert_eq!(r.gain_mb(), 900);
         assert_eq!(r.short(), "39 apps, 900 MB");
         assert!(r.summary().contains("3 protected processes were skipped"));
         assert!(f.ops().is_empty());
@@ -706,14 +702,20 @@ mod tests {
     }
 
     #[test]
-    fn deadline_backs_off_only_after_a_useless_pressure_purge() {
+    fn deadline_backs_off_after_a_pressure_purge() {
         let f = Fake::new(10);
-        let mut r = run(&f, Kind::Gentle, Trigger::Pressure, &[]);
+        // However much it moved: 900 MB trimmed is not 900 MB gained.
+        let mut r = run(&f, Kind::Trim, Trigger::Pressure, &[]);
         assert_eq!(next_deadline(&r, 1000), 1000 + BACKOFF_MS);
         r.trigger = Trigger::Manual;
         assert_eq!(next_deadline(&r, 1000), 1000 + COOLDOWN_MS);
-        let r = run(&Fake::new(500), Kind::Gentle, Trigger::Pressure, &[]);
-        assert_eq!(next_deadline(&r, 1000), 1000 + COOLDOWN_MS);
+    }
+
+    fn cache_purge_on() -> Config {
+        Config {
+            auto_purge_cache: true,
+            ..Config::default()
+        }
     }
 
     fn hogging() -> Observed {
@@ -737,7 +739,7 @@ mod tests {
 
     #[test]
     fn pressure_purge_waits_for_the_deadline() {
-        let cfg = Config::default();
+        let cfg = cache_purge_on();
         let mut m = Monitor::default();
         let o = hogging();
         assert_eq!(m.tick(&cfg, &o, 1000, 5000, 0).job, None);
@@ -749,17 +751,17 @@ mod tests {
 
     #[test]
     fn game_start_trims_once_and_then_nothing_runs_under_the_game() {
-        let cfg = Config::default();
+        let cfg = cache_purge_on();
         let mut m = Monitor::default();
         let mut o = hogging();
         o.fullscreen = Some(77);
         assert_eq!(m.tick(&cfg, &o, 0, 0, 0).job, None, "not confirmed yet");
-        o.game_alive = true;
+        o.running = vec![77];
         assert_eq!(
             m.tick(&cfg, &o, 10, 0, 0).job,
             Some((Kind::Trim, Trigger::GameStart))
         );
-        assert_eq!(m.game(), Some(77));
+        assert_eq!(m.games(), [77]);
         assert_eq!(
             m.tick(&cfg, &o, 20, 0, 0).job,
             None,
@@ -768,13 +770,13 @@ mod tests {
         o.stats.available_mb = 100; // even critical
         assert_eq!(m.tick(&cfg, &o, 30, 0, 0).job, None);
         o.fullscreen = None;
-        o.game_alive = false;
+        o.running = vec![1];
         // Game-exit clean is off by default: back to normal pressure handling.
         assert_eq!(
             m.tick(&cfg, &o, 40, 0, 0).job,
             Some((Kind::Trim, Trigger::Pressure))
         );
-        assert_eq!(m.game(), None);
+        assert!(m.games().is_empty());
     }
 
     #[test]
@@ -790,7 +792,7 @@ mod tests {
             ..Default::default()
         };
         m.tick(&cfg, &o, 0, 0, 0);
-        o.game_alive = true;
+        o.running = vec![77];
         assert_eq!(
             m.tick(&cfg, &o, 1, 0, 0).job,
             Some((Kind::Trim, Trigger::GameStart))
@@ -804,7 +806,56 @@ mod tests {
         assert_eq!(m.tick(&cfg, &o, 6, 0, 0).job, None);
         o.fullscreen = None;
         assert_eq!(m.tick(&cfg, &o, 7, 0, 0).job, None);
-        assert_eq!(m.game(), Some(77));
+        assert_eq!(m.games(), [77]);
+    }
+
+    #[test]
+    fn a_second_fullscreen_app_does_not_unprotect_the_game() {
+        let cfg = Config {
+            clean_on_game_exit: true,
+            ..Config::default()
+        };
+        let mut m = Monitor::default();
+        let mut o = Observed {
+            can_purge_cache: true,
+            running: vec![77, 88],
+            ..Default::default()
+        };
+        let mut now = 0;
+        let mut ticks = |m: &mut Monitor, o: &Observed| {
+            now += 2;
+            m.tick(&cfg, o, now, 0, 0);
+            m.tick(&cfg, o, now + 1, 0, 0).job
+        };
+        let start = Some((Kind::Trim, Trigger::GameStart));
+        o.fullscreen = Some(77);
+        assert_eq!(ticks(&mut m, &o), start);
+        o.fullscreen = Some(88);
+        assert_eq!(ticks(&mut m, &o), start);
+        assert_eq!(m.games(), [77, 88], "both are protected");
+        o.fullscreen = Some(77);
+        assert_eq!(ticks(&mut m, &o), None, "back to the first: not a new game");
+        // One exits, the other still runs: not over yet.
+        (o.fullscreen, o.running) = (None, vec![77]);
+        assert_eq!(m.tick(&cfg, &o, 90, 0, 0).job, None);
+        o.running = vec![1];
+        assert_eq!(
+            m.tick(&cfg, &o, 91, 0, 0).job,
+            Some((Kind::Gentle, Trigger::GameExit))
+        );
+    }
+
+    #[test]
+    fn a_fullscreen_browser_blocks_purges_but_is_not_a_game() {
+        let mut m = Monitor::default();
+        let mut o = hogging();
+        o.fullscreen = Some(77);
+        o.not_a_game = true;
+        o.running = vec![77];
+        for t in 0..3 {
+            assert_eq!(m.tick(&cache_purge_on(), &o, t, 0, 0).job, None);
+        }
+        assert!(m.games().is_empty());
     }
 
     #[test]
@@ -820,11 +871,11 @@ mod tests {
             ..Default::default()
         };
         m.tick(&cfg, &o, 0, 0, 0);
-        o.game_alive = true;
+        o.running = vec![77];
         m.tick(&cfg, &o, 10, 0, 0);
         o.fullscreen = None; // alt-tabbed out: the game still runs
         assert_eq!(m.tick(&cfg, &o, 20, 0, 0).job, None);
-        o.game_alive = false;
+        o.running = vec![1];
         assert_eq!(
             m.tick(&cfg, &o, 30, 0, 0).job,
             Some((Kind::Gentle, Trigger::GameExit))
@@ -848,13 +899,13 @@ mod tests {
 
     #[test]
     fn battery_and_pause_block_everything() {
-        let cfg = Config::default();
+        let cfg = cache_purge_on();
         let mut o = hogging();
         o.on_battery = true;
         assert_eq!(Monitor::default().tick(&cfg, &o, 0, 0, 0).job, None);
         o.on_battery = false;
         o.fullscreen = Some(77);
-        o.game_alive = true;
+        o.running = vec![77];
         let mut m = Monitor::default();
         m.tick(&cfg, &o, 0, 0, 10);
         assert_eq!(m.tick(&cfg, &o, 1, 0, 10).job, None, "paused");
@@ -863,14 +914,21 @@ mod tests {
     #[test]
     fn switches_and_privileges_are_respected() {
         let mut o = hogging();
+        let cfg = Config::default();
+        assert_eq!(
+            Monitor::default().tick(&cfg, &o, 0, 0, 0).job,
+            None,
+            "the cache is left alone unless asked"
+        );
         let off = Config {
             auto_purge: false,
+            auto_purge_cache: true,
             ..Config::default()
         };
         assert_eq!(Monitor::default().tick(&off, &o, 0, 0, 0).job, None);
         o.can_purge_cache = false;
-        let cfg = Config::default();
-        assert_eq!(Monitor::default().tick(&cfg, &o, 0, 0, 0).job, None);
+        let on = cache_purge_on();
+        assert_eq!(Monitor::default().tick(&on, &o, 0, 0, 0).job, None);
         o.stats.available_mb = 500; // critical: trimming needs no privilege
         assert_eq!(
             Monitor::default().tick(&cfg, &o, 0, 0, 0).job,

@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Purge on real memory pressure (never under a fullscreen game or on battery).
+    /// Trim background apps when available memory is critical (never under a fullscreen
+    /// game or on battery).
     pub auto_purge: bool,
+    /// With `auto_purge`, also purge a big cache under commit pressure. Cached pages are
+    /// available already, so this gains nothing in our measurements: off by default.
+    pub auto_purge_cache: bool,
     /// Trim background apps once when a fullscreen app (a game) takes over.
     pub trim_on_game_start: bool,
     pub clean_on_game_exit: bool,
@@ -29,6 +33,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             auto_purge: true,
+            auto_purge_cache: false,
             trim_on_game_start: true,
             clean_on_game_exit: false,
             clean_on_lock: false,
@@ -46,6 +51,8 @@ impl Config {
     /// Parses and clamps every threshold into a range that can't misbehave (e.g. a
     /// critical level of 100% would trim nonstop).
     pub fn from_json(s: &str) -> Result<Self, String> {
+        // Notepad and PowerShell can save UTF-8 with a byte-order mark; JSON has none.
+        let s = s.trim_start_matches('\u{feff}');
         let mut c: Config = serde_json::from_str(s).map_err(|e| e.to_string())?;
         let t = &mut c.thresholds;
         t.critical_available_pct = t.critical_available_pct.min(20);
@@ -61,26 +68,28 @@ impl Config {
     }
 }
 
-/// The config, plus an error to show when the file on disk was unusable.
-pub fn load(path: &Path) -> (Config, Option<String>) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => match Config::from_json(&text) {
-            Ok(c) => (c, None),
+/// The settings on disk, or `fallback` when there are none or they are unusable (then with
+/// an error to show).
+pub fn load(path: &Path, fallback: Config) -> (Config, Option<String>) {
+    let error = match std::fs::read(path) {
+        Ok(bytes) => match std::str::from_utf8(&bytes)
+            .map_err(|_| "the file is not UTF-8 text".to_string())
+            .and_then(Config::from_json)
+        {
+            Ok(c) => return (c, None),
             Err(e) => {
-                // Keep the user's edits: move the broken file aside before defaults replace it.
+                // Keep the user's edits: move the broken file aside before a save replaces it.
                 let bad = backup_path(path);
-                let moved = std::fs::rename(path, &bad).is_ok();
-                let msg = if moved {
-                    format!("{e}. Saved it as {} and using defaults.", bad.display())
-                } else {
-                    format!("{e}. Using defaults.")
-                };
-                (Config::default(), Some(msg))
+                match std::fs::rename(path, &bad) {
+                    Ok(()) => format!("{e}. Kept that file as {}.", bad.display()),
+                    Err(_) => e,
+                }
             }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
-        Err(e) => (Config::default(), Some(e.to_string())),
-    }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (fallback, None),
+        Err(e) => e.to_string(),
+    };
+    (fallback, Some(error))
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -151,6 +160,8 @@ mod tests {
         let t = Config::from_json(r#"{"thresholds": {"commit_warn_pct": 80}}"#).unwrap();
         assert_eq!(t.thresholds.commit_warn_pct, 80);
         assert_eq!(t.thresholds.critical_available_pct, 6);
+        let bom = Config::from_json("\u{feff}{\"auto_purge\": false}").unwrap();
+        assert!(!bom.auto_purge, "UTF-8 with a byte-order mark");
     }
 
     #[test]
@@ -189,23 +200,31 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
 
-        assert_eq!(load(&path), (Config::default(), None), "missing file");
+        let current = Config {
+            skip_processes: vec!["game.exe".into()],
+            ..Config::default()
+        };
+        let missing = load(&path, current.clone());
+        assert_eq!(missing, (current.clone(), None), "missing file");
 
-        std::fs::write(&path, "{ not json").unwrap();
-        let (c, err) = load(&path);
-        assert_eq!(c, Config::default());
-        assert!(err.unwrap().contains("config.json.bad"));
-        assert_eq!(
-            std::fs::read_to_string(backup_path(&path)).unwrap(),
-            "{ not json"
-        );
+        // Bad JSON, and text saved in a legacy code page (0xEB is e-diaeresis in 1252).
+        for broken in [
+            &b"{ not json"[..],
+            b"{\"skip_processes\": [\"loj\xEB.exe\"]}",
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            let (c, err) = load(&path, current.clone());
+            assert_eq!(c, current, "the settings in use stay");
+            assert!(err.unwrap().contains("config.json.bad"));
+            assert_eq!(std::fs::read(backup_path(&path)).unwrap(), broken);
+        }
 
         let custom = Config {
             clean_on_lock: true,
             ..Config::default()
         };
         save(&path, &custom).unwrap();
-        assert_eq!(load(&path), (custom, None));
+        assert_eq!(load(&path, Config::default()), (custom, None));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

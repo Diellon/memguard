@@ -22,8 +22,9 @@ around that:
 
 - **When a game starts** (an app stays fullscreen for about 10 seconds), it trims
   background apps (browsers, chat, launchers) so the game can take their memory. The game
-  is never trimmed until it exits, even while you alt-tab out, and alt-tabbing back does
-  not count as a new game.
+  is never trimmed until it exits, even while you alt-tab out or watch a fullscreen video,
+  and alt-tabbing back does not count as a new game. Browsers, video players and Steam's
+  Big Picture don't count as games.
 - **During a game** it only shows pressure: no automatic purge runs while a fullscreen
   app owns the screen, idle or not.
 - **After a game, when idle or when you lock the PC** (all optional, off by default) it
@@ -76,15 +77,20 @@ installer puts it there for you.
 | Action | What it does | When it runs |
 |---|---|---|
 | **Gentle clean** | Drops only low-priority cached pages. | Tray menu, dashboard; optionally after a game, when idle or when locked. |
-| **Trim background apps** | Empties the working sets of every app except the one in front, the running game, the compositor (dwm.exe), the audio engine, the shell (Explorer, Start, search, typing), Defender, system processes and your skip list. Their pages move to the cache and come back cheaply if needed. | Tray menu, dashboard, hotkey Ctrl+Alt+Shift+M, once when a game goes fullscreen, and automatically when available memory is critical. |
+| **Trim background apps** | Empties the working sets of every app except the one you were just using, the running game, the compositor (dwm.exe), the audio engine, the shell (Explorer, Start, search, typing), Defender, system processes and your skip list. Their pages move to the cache and come back cheaply if needed. | Tray menu, dashboard, hotkey Ctrl+Alt+Shift+M, once when a game goes fullscreen, and automatically when available memory is critical. |
 | **Deep clean** | Everything: flushes the file cache and the whole standby list, empties every working set (the game's too) and writes out modified pages. Expect stutter and longer loads afterwards. | Manual only. Asks first when a fullscreen app is running. |
 
-The automatic purge on memory pressure is a gentle clean that falls back to the whole
-standby list only when the gentle pass frees less than 64 MB. It runs only when all of
-these hold: the free list is under 1.5% of RAM, the cache is over 15%, and commit charge
-is at or above 60% of the limit. It never runs under a fullscreen app, on battery, or
-while paused (tray menu → *Pause automatic actions for 1 hour*), and it can be switched
-off (tray menu → *Automatic*).
+When available memory is critical, MemGuard trims background apps by itself. It never does
+so under a fullscreen app, on battery, or while paused (tray menu → *Pause automatic
+actions for 1 hour*), and it can be switched off (tray menu → *Automatic*). The next
+automatic trim or purge waits at least 5 minutes.
+
+The cache is left alone. `auto_purge_cache` adds an automatic cache purge under the same
+rules: a gentle clean that falls back to the whole standby list when it frees less than
+64 MB. It needs the free list under 1.5% of RAM, the cache over 15%, and commit charge at
+or above 60% of the limit. It is off because it did not help when measured: on a 4 GB test
+machine three such purges dropped 0.7–1.4 GB of cache and changed available memory by
+−31, −20 and +4 MB.
 
 ### Dashboard
 
@@ -105,13 +111,14 @@ leak is found.
 
 `%APPDATA%\MemGuard\config.json` is created on first run; open it from the tray menu
 (*Edit settings…*). MemGuard picks up saved changes while it runs. If the file can't be
-read, the current settings stay, and a broken file found at startup is kept as
-`config.json.bad` and replaced with the defaults. Thresholds outside a sane range are
+read, the current settings stay. A broken file found at startup, or when you change a
+setting from the menu, is kept as `config.json.bad` and replaced. Thresholds outside a sane range are
 clamped (for example `critical_available_pct` to at most 20).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `auto_purge` | `true` | Purge on real memory pressure (see above). |
+| `auto_purge` | `true` | Trim background apps when available memory is critical. |
+| `auto_purge_cache` | `false` | With `auto_purge`, also purge a big cache under commit pressure (see above). |
 | `trim_on_game_start` | `true` | Trim background apps once when a fullscreen app takes over. |
 | `clean_on_game_exit` | `false` | Gentle clean when the game's process exits. |
 | `clean_on_lock` | `false` | Gentle clean when you lock the PC. |
@@ -121,7 +128,7 @@ clamped (for example `critical_available_pct` to at most 20).
 | `hotkey` | `"Ctrl+Alt+Shift+M"` | Runs *Trim background apps*. Ctrl, Alt, Shift, Win plus A–Z, 0–9 or F1–F24. `""` turns it off. |
 | `skip_processes` | `[]` | Exe names a trim must never touch, e.g. `["eldenring.exe"]`. |
 | `thresholds.critical_available_pct` | `6` | Below this % of RAM available, background apps are trimmed. |
-| `thresholds.free_low_pct` | `1.5` | The pressure purge needs the free list under this % of RAM, |
+| `thresholds.free_low_pct` | `1.5` | The automatic cache purge needs the free list under this % of RAM, |
 | `thresholds.standby_big_pct` | `15` | the cache over this %, |
 | `thresholds.commit_pressure_pct` | `60` | and commit charge at or above this % of the commit limit. |
 | `thresholds.commit_warn_pct` | `90` | Warn when commit charge reaches this %. |
@@ -150,7 +157,7 @@ purge kind=Gentle trigger=manual free=20->220 standby=1357->1157 avail=1377->137
 
 To see whether cleaning helps *your* games: record frametimes with
 [PresentMon](https://github.com/GameTechDev/PresentMon) or CapFrameX for a few minutes,
-run a Deep clean halfway (by hotkey or from the tray), and compare the 1% lows before and
+run a Deep clean halfway (from the tray menu), and compare the 1% lows before and
 after the timestamp in the log. Then do the same with a Gentle clean. Expect the Deep
 clean to make things briefly worse and the Gentle clean to change nothing. If that's what
 you see, keep the defaults and run *Trim background apps* before you play.
@@ -186,7 +193,7 @@ moves; they are not a gaming benchmark.
 cargo test                                                      # any OS: the shared logic
 cargo xwin build --release --target x86_64-pc-windows-msvc       # Linux, needs cargo-xwin
 cargo build --release --target x86_64-pc-windows-msvc            # Windows
-iscc /DVersion=0.9.0 installer\memguard.iss                      # installer, Inno Setup 6.3+
+iscc /DVersion=0.9.2 installer\memguard.iss                      # installer, Inno Setup 6.3+
 python3 assets/make_icons.py                                     # regenerate icons (Pillow)
 ```
 

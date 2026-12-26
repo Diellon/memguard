@@ -372,11 +372,12 @@ fn side_text() -> String {
 fn status_text() -> String {
     let state = app::state();
     let cfg = lock(&state.config).clone();
-    let admin = if state.privs.profile {
-        "Running as administrator".to_string()
+    let admin = if state.busy.load(Relaxed) {
+        "Cleaning…"
+    } else if state.privs.profile {
+        "Running as administrator"
     } else {
         "Not administrator: cache cleaning is off (tray menu → Restart as administrator)"
-            .to_string()
     };
     let paused = state
         .paused_until_ms
@@ -384,8 +385,8 @@ fn status_text() -> String {
         .saturating_sub(crate::sys::now_ms());
     let auto = match (cfg.auto_purge, paused) {
         (_, p) if p > 0 => format!("automatic actions paused, {} min left", p.div_ceil(60_000)),
-        (true, _) => "auto-purge on".into(),
-        (false, _) => "auto-purge off".into(),
+        (true, _) => "low-memory trim on".into(),
+        (false, _) => "low-memory trim off".into(),
     };
     let start = if state.autostart.load(Relaxed) {
         "starts with Windows"
@@ -418,10 +419,11 @@ pub fn refresh() {
     }
     set_text(1, side, side_text());
     set_text(2, status, status_text());
-    let busy = state.busy.load(Relaxed);
     let admin = state.privs.profile;
     unsafe {
-        for (b, enabled) in buttons.iter().zip([!busy && admin, !busy, !busy && admin]) {
+        // Not disabled while cleaning (a second click is ignored then anyway): disabling the
+        // focused button would take the keyboard focus away for good.
+        for (b, enabled) in buttons.iter().zip([admin, true, admin]) {
             let _ = EnableWindow(*b, enabled);
         }
         let dpi = DASH.with(|d| d.borrow().as_ref().map_or(96, |d| d.dpi)) as i32;

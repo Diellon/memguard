@@ -9,6 +9,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL,
 };
@@ -21,10 +22,13 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
-    SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState, QUNS_APP, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    EnumWindows, FindWindowExW, GetForegroundWindow, GetShellWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
 };
 
 /// Monotonic milliseconds since startup.
@@ -50,10 +54,17 @@ pub fn memory_stats() -> Option<MemoryStats> {
     })
 }
 
-/// A fullscreen game, video or presentation owns the screen.
+/// A fullscreen game, video or presentation owns the screen. Store (UWP) apps report
+/// QUNS_APP when fullscreen.
 pub fn fullscreen() -> bool {
     unsafe { SHQueryUserNotificationState() }.is_ok_and(|s| {
-        s == QUNS_BUSY || s == QUNS_RUNNING_D3D_FULL_SCREEN || s == QUNS_PRESENTATION_MODE
+        [
+            QUNS_BUSY,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            QUNS_PRESENTATION_MODE,
+            QUNS_APP,
+        ]
+        .contains(&s)
     })
 }
 
@@ -79,8 +90,8 @@ pub fn fullscreen_pid() -> Option<u32> {
         if r.left > m.left || r.top > m.top || r.right < m.right || r.bottom < m.bottom {
             return None;
         }
+        Some(window_pid(w)).filter(|&p| p != 0)
     }
-    Some(foreground_pid()).filter(|&p| p != 0)
 }
 
 pub fn on_battery() -> bool {
@@ -99,10 +110,51 @@ pub fn idle_ms() -> u64 {
     unsafe { GetTickCount() }.wrapping_sub(li.dwTime) as u64
 }
 
-pub fn foreground_pid() -> u32 {
+/// The process behind a window; 0 if there is none. The window of a Store (UWP) app belongs
+/// to ApplicationFrameHost.exe, and the app itself owns the CoreWindow inside it.
+fn window_pid(w: HWND) -> u32 {
     let mut pid = 0;
-    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    unsafe {
+        let core = FindWindowExW(w, None, w!("Windows.UI.Core.CoreWindow"), PCWSTR::null());
+        let w = core
+            .ok()
+            .filter(|c| !w.is_invalid() && !c.is_invalid())
+            .unwrap_or(w);
+        GetWindowThreadProcessId(w, Some(&mut pid));
+    }
     pid
+}
+
+/// The app the user is in. While our own menu or dashboard, or the taskbar, is in front,
+/// that is the topmost app window below it.
+pub fn front_app_pid() -> u32 {
+    /// Stops at the first ordinary app window (EnumWindows goes from top to bottom).
+    unsafe extern "system" fn first_app(w: HWND, found: LPARAM) -> BOOL {
+        let style = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+        let mut cloaked = 0u32; // set for suspended Store apps and other virtual desktops
+        let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut cloaked as *mut u32 as _, 4);
+        let pid = window_pid(w);
+        let skip = !IsWindowVisible(w).as_bool()
+            || IsIconic(w).as_bool()
+            || cloaked != 0
+            || style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+            || pid == std::process::id()
+            || pid == window_pid(GetShellWindow());
+        if !skip {
+            *(found.0 as *mut u32) = pid;
+        }
+        skip.into()
+    }
+    unsafe {
+        let front = window_pid(GetForegroundWindow());
+        if front != 0 && front != std::process::id() && front != window_pid(GetShellWindow()) {
+            return front;
+        }
+        let mut found = 0u32;
+        // Stopping early makes this return an error; `found` says what happened.
+        let _ = EnumWindows(Some(first_app), LPARAM(&mut found as *mut u32 as isize));
+        found
+    }
 }
 
 /// Executable file name of a process, or "" if it can't be opened.
@@ -217,7 +269,7 @@ fn trim_process(pid: u32) -> bool {
 /// cheaply if the app touches them again.
 pub fn trim_background(skip: &[String]) -> Trimmed {
     let own = std::process::id();
-    let fg = foreground_pid();
+    let fg = front_app_pid();
     let before = ntapi::processes();
     let mut done = HashMap::new();
     let mut denied = 0;

@@ -142,6 +142,7 @@ const NEVER_TRIM: &[&str] = &[
     "csrss.exe",
     "wininit.exe",
     "winlogon.exe",
+    "logonui.exe",
     "services.exe",
     "lsass.exe",
     "lsaiso.exe",
@@ -149,9 +150,12 @@ const NEVER_TRIM: &[&str] = &[
     "audiodg.exe",
     "explorer.exe",
     "sihost.exe",
+    "shellhost.exe",
     "shellexperiencehost.exe",
     "startmenuexperiencehost.exe",
     "searchhost.exe",
+    "searchapp.exe",
+    "applicationframehost.exe",
     "textinputhost.exe",
     "ctfmon.exe",
     "fontdrvhost.exe",
@@ -166,6 +170,35 @@ pub fn trim_allowed(name: &str, pid: u32, own_pid: u32, fg_pid: u32, skip: &[Str
         && pid != fg_pid
         && !NEVER_TRIM.iter().any(|n| n.eq_ignore_ascii_case(name))
         && !skip.iter().any(|n| n.trim().eq_ignore_ascii_case(name))
+}
+
+/// Apps people run fullscreen that are not games: browsers, video players, Steam's Big
+/// Picture. Treating one as a game would trim everything else for a video, and then keep
+/// a browser's memory off limits when the real game starts.
+const NOT_A_GAME: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "vlc.exe",
+    "mpv.exe",
+    "mpc-hc64.exe",
+    "mpc-be64.exe",
+    "potplayermini64.exe",
+    "microsoft.media.player.exe",
+    "video.ui.exe",
+    "steamwebhelper.exe",
+];
+
+/// Whether a fullscreen process counts as a game. The desktop itself (Explorer) can look
+/// fullscreen on a second monitor, so nothing on the never-trim list does either.
+pub fn can_be_game(name: &str) -> bool {
+    !NEVER_TRIM
+        .iter()
+        .chain(NOT_A_GAME)
+        .any(|n| n.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
@@ -292,5 +325,13 @@ mod tests {
         assert!(!ok("explorer.exe", 300));
         assert!(!ok("game.exe", 300), "skip list, any case");
         assert!(!ok("", 300));
+    }
+
+    #[test]
+    fn browsers_players_and_the_shell_are_not_games() {
+        assert!(can_be_game("eldenring.exe"));
+        for name in ["Chrome.exe", "vlc.exe", "explorer.exe", "LogonUI.exe", ""] {
+            assert!(!can_be_game(name), "{name:?}");
+        }
     }
 }

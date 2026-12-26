@@ -6,7 +6,7 @@ use memguard::cleaner::{self, Busy, Kind, Monitor, Observed, Report, Trigger};
 use memguard::config::{self, Config};
 use memguard::leaks::{Leak, LeakDetector};
 use memguard::lock;
-use memguard::policy::{MemoryLists, MemoryStats};
+use memguard::policy::{can_be_game, MemoryLists, MemoryStats};
 use std::collections::VecDeque;
 use std::io::Write;
 use std::path::PathBuf;
@@ -64,8 +64,8 @@ pub struct AppState {
     pub history: Mutex<VecDeque<Report>>,
     pub notices: Mutex<Vec<Notice>>,
     pub leaks: Mutex<Vec<Leak>>,
-    /// Exe name of the running game: no trim touches it, even when it is not in front.
-    pub game: Mutex<Option<String>>,
+    /// Exe names of the running games: no trim touches them, even when not in front.
+    pub games: Mutex<Vec<String>>,
     /// Last good samples, newest last (a failed query keeps the previous one).
     pub samples: Mutex<VecDeque<Sample>>,
     /// Registered messages; 0 if registration failed (then never matched).
@@ -126,8 +126,8 @@ pub fn execute(state: &AppState, kind: Kind, trigger: Trigger) -> Option<Report>
         let c = lock(&state.config);
         (c.skip_processes.clone(), c.notifications)
     };
-    skip.extend(lock(&state.game).clone());
-    let foreground = sys::process_name(sys::foreground_pid());
+    skip.extend(lock(&state.games).clone());
+    let foreground = sys::process_name(sys::front_app_pid());
     let mut r = cleaner::run(&WinSys(&state.nt), kind, trigger, &skip);
     r.foreground = foreground;
     r.at_ms = sys::now_ms();
@@ -230,32 +230,34 @@ fn monitor(state: &'static AppState) {
         let cfg = lock(&state.config).clone();
         // ~1 ms on a busy machine; tells whether the game still runs, and feeds the leak check.
         let procs = ntapi::processes();
-        if let Some(stats) = sys::memory_stats() {
+        // An empty list is a failed query, not a sign that every game exited.
+        if let Some(stats) = sys::memory_stats().filter(|_| !procs.is_empty()) {
             let own = std::process::id();
+            let name = |pid: u32| procs.iter().find(|p| p.pid == pid).map(|p| p.name.clone());
+            let fullscreen = sys::fullscreen_pid().filter(|&p| p != own);
             let o = Observed {
                 stats,
                 lists: ntapi::memory_lists(),
-                fullscreen: sys::fullscreen_pid().filter(|&p| p != own),
+                fullscreen,
+                not_a_game: !fullscreen.and_then(name).is_some_and(|n| can_be_game(&n)),
                 // shortcut: a pid reused within one 5 s tick reads as the game still running.
-                game_alive: mon.game().is_some_and(|g| procs.iter().any(|p| p.pid == g)),
+                running: procs.iter().map(|p| p.pid).collect(),
                 on_battery: sys::on_battery(),
                 idle_ms: sys::idle_ms(),
                 can_purge_cache: state.privs.profile,
             };
             let deadline = state.deadline_ms.load(Relaxed);
-            let was = mon.game();
+            let was = mon.games().to_vec();
             let tick = mon.tick(&cfg, &o, now, deadline, state.paused_until_ms.load(Relaxed));
-            if mon.game() != was {
-                let name = mon
-                    .game()
-                    .and_then(|g| procs.iter().find(|p| p.pid == g))
-                    .map(|p| p.name.clone());
-                match (&name, was) {
-                    (Some(n), _) => log::info(format!("game: {n} (protected from trims)")),
-                    (None, Some(pid)) => log::info(format!("game exited (pid {pid})")),
-                    _ => {}
+            if mon.games() != was {
+                for &pid in mon.games().iter().filter(|p| !was.contains(p)) {
+                    let n = name(pid).unwrap_or_default();
+                    log::info(format!("game: {n} (pid {pid}, protected from trims)"));
                 }
-                *lock(&state.game) = name;
+                for pid in was.iter().filter(|p| !mon.games().contains(p)) {
+                    log::info(format!("game exited (pid {pid})"));
+                }
+                *lock(&state.games) = mon.games().iter().filter_map(|&p| name(p)).collect();
             }
             if let Some(pct) = tick.commit_warning {
                 log::warn(format!("commit charge at {pct}%"));
@@ -273,7 +275,7 @@ fn monitor(state: &'static AppState) {
                 execute(state, kind, trigger);
             }
         }
-        if now >= next_leak_sample {
+        if now >= next_leak_sample && !procs.is_empty() {
             next_leak_sample = now + LEAK_SAMPLE_MS;
             let fresh = leaks.sample(
                 procs
@@ -338,11 +340,13 @@ pub fn guarded(
         .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wp, lp) })
 }
 
-/// Re-reads the file first, so edits made in it since startup are not overwritten.
+/// Re-reads the file first, so edits made in it since startup are not overwritten. If it
+/// is broken, the settings in use are the base, not the defaults.
 pub fn update_config(f: impl FnOnce(&mut Config)) {
     let state = state();
     let path = config_path();
-    let (mut c, err) = config::load(&path);
+    let current = lock(&state.config).clone();
+    let (mut c, err) = config::load(&path, current);
     if let Some(e) = err {
         log::warn(format!("config.json: {e}"));
         notify(state, "Settings file was invalid", &e, true);
@@ -519,7 +523,7 @@ fn command_line(args: &[String]) -> Option<i32> {
                 return Some(1);
             };
             let privs = sys::enable_privileges();
-            let (cfg, _) = config::load(&config_path());
+            let (cfg, _) = config::load(&config_path(), Config::default());
             let r = cleaner::run(&WinSys(&nt), kind, Trigger::Cli, &cfg.skip_processes);
             log::info(r.log_line());
             let admin = if privs.profile {
@@ -603,6 +607,13 @@ pub fn run() {
     // Already running: open its window instead of failing silently.
     let show_msg = unsafe { RegisterWindowMessageW(w!("MemGuardShow")) };
     if let Some(h) = find_running() {
+        // The user launched us, so we may take the foreground; the running instance may not
+        // unless we pass that on, and its window would open behind this one's.
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let _ = AllowSetForegroundWindow(pid);
+        }
         if show_msg == 0 || unsafe { PostMessageW(h, show_msg, WPARAM(0), LPARAM(0)) }.is_err() {
             message(
                 "MemGuard is already running. Look for its icon in the system tray.",
@@ -639,7 +650,7 @@ pub fn run() {
             MB_ICONERROR,
         );
     };
-    let (cfg, cfg_err) = config::load(&config_path());
+    let (cfg, cfg_err) = config::load(&config_path(), Config::default());
     if !config_path().exists() {
         // Write the defaults, so the file is there to edit. A broken file was moved to
         // config.json.bad first, so this never overwrites the user's edits.
@@ -663,7 +674,7 @@ pub fn run() {
         history: Mutex::new(VecDeque::new()),
         notices: Mutex::new(Vec::new()),
         leaks: Mutex::new(Vec::new()),
-        game: Mutex::new(None),
+        games: Mutex::new(Vec::new()),
         samples: Mutex::new(VecDeque::new()),
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         show_msg,
